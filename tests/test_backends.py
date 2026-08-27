@@ -133,6 +133,22 @@ def test_the_kv_backend_keeps_documents_under_one_namespace(kv_store) -> None:
     assert [json.loads(line)["id"] for line in lines] == [1, 2]
 
 
+def test_listing_sessions_does_not_re_probe_every_document(kv_store) -> None:
+    """The history page must not cost a round trip per document per session."""
+    store, fake = kv_store
+    for _ in range(3):
+        exercise(store)
+    fake.commands.clear()
+
+    rows = store.list_sessions()
+
+    assert len(rows) == 3
+    probes = [c for c in fake.commands if c[0].upper() == "SISMEMBER"]
+    assert probes == [], "session ids come from the backend index already"
+    # One listing call, then four document reads per session.
+    assert len(fake.commands) == 1 + 3 * 4
+
+
 def test_a_torn_jsonl_line_costs_only_that_line(kv_store) -> None:
     store, fake = kv_store
     session_id = exercise(store)

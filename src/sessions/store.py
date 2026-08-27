@@ -283,16 +283,22 @@ class SessionStore:
     # -- listing / loading -------------------------------------------------------
 
     def list_sessions(self) -> list[dict[str, Any]]:
-        """History-page summaries, newest first."""
+        """History-page summaries, newest first.
+
+        Reads go straight to the backend: the ids come from its own index, so
+        they need no validation, and re-checking existence for every document
+        would cost the history page four extra round trips per session against
+        a network-backed store.
+        """
         out: list[dict[str, Any]] = []
         for session_id in self.backend.session_ids():
-            meta = self._read_json(session_id, META)
+            meta = _as_json(self.backend.read(session_id, META))
             if meta is None:
                 continue  # a session whose creation did not finish
             settings = normalize_settings(meta.get("settings"))
-            utterances = self._read_jsonl(session_id, UTTERANCES)
+            utterances = json_lines(self.backend.read(session_id, UTTERANCES))
             duration = max((u.get("t1", 0.0) for u in utterances), default=0.0)
-            snapshot = (self._read_json(session_id, STATE) or {}).get("state", {})
+            snapshot = (_as_json(self.backend.read(session_id, STATE)) or {}).get("state", {})
             if not isinstance(snapshot, dict):
                 snapshot = {}
             out.append({
@@ -312,7 +318,7 @@ class SessionStore:
                 "platform": settings["platform"],
                 "analysis_depth": settings["analysis_depth"],
                 "story_format": settings["story_format"],
-                "has_context": bool(self._read_jsonl(session_id, CONTEXT)),
+                "has_context": bool(json_lines(self.backend.read(session_id, CONTEXT))),
             })
         return out
 
@@ -335,14 +341,7 @@ class SessionStore:
 
     def _read_json(self, session_id: str, name: str) -> dict[str, Any] | None:
         self.session_id(session_id)
-        text = self.backend.read(session_id, name)
-        if text is None:
-            return None
-        try:
-            document = json.loads(text)
-        except json.JSONDecodeError:
-            return None
-        return document if isinstance(document, dict) else None
+        return _as_json(self.backend.read(session_id, name))
 
     def _write_json(self, session_id: str, name: str, document: dict[str, Any]) -> None:
         self.backend.write(session_id, name,
@@ -360,6 +359,17 @@ class SessionStore:
                      records: list[dict[str, Any]]) -> None:
         body = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
         self.backend.write(session_id, name, body)
+
+
+def _as_json(text: str | None) -> dict[str, Any] | None:
+    """Parse one stored document, treating unreadable content as absent."""
+    if text is None:
+        return None
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return document if isinstance(document, dict) else None
 
 
 def _artifact(name: str) -> str:
