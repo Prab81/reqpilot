@@ -1,10 +1,14 @@
 # ReqPilot
 
-ReqPilot is a local-first requirements elicitation copilot for business analysts.
-It listens to an in-room workshop through the computer microphone or imports an
-existing Teams/Copilot transcript, then maintains a live transcript, visual
-requirements canvas, targeted clarifying questions, a traceable BRD, and
-delivery-ready epics and user stories.
+ReqPilot is a requirements elicitation copilot for business analysts. It listens
+to an in-room workshop through the microphone or imports an existing
+Teams/Copilot transcript, then maintains a live transcript, a visual
+requirements canvas the room can watch, targeted clarifying questions, a
+traceable BABOK business requirements document, and a delivery-ready backlog.
+
+It runs in two shapes — a local-first build that transcribes on your machine,
+and a hosted build where the browser transcribes instead. Both run the same
+session, analysis, and delivery code. See `docs/DEPLOYMENT.md`.
 
 ReqPilot runs beside Microsoft Teams rather than inside it. It does not join a
 meeting, install a Teams application, or capture system audio. For remote work
@@ -14,15 +18,36 @@ knowledge and consent.
 
 ## Product modes
 
+### Before the workshop
+
+- Name and tag the session, and choose how deeply the copilot should probe:
+  high level, balanced, or detailed. Balanced is the default and deliberately
+  stops short of field-level minutiae.
+- Name the delivery platform (Pega, Salesforce, ServiceNow, anything) and paste
+  its capability constraints. Requirements that sit outside what the platform
+  offers are then raised as platform-fit gaps rather than passing silently.
+- Upload the briefing documents — scope notes, current-state documentation,
+  prior requirements — and ReqPilot builds a baseline canvas the room can react
+  to instead of starting blank. Briefing content stays background: it never
+  becomes transcript evidence.
+
 ### Live workshop
 
-- Browser microphone capture with explicit permission.
-- Streaming Zipformer partial transcript and punctuated Parakeet final text.
+- Microphone capture with explicit permission: local speech models where they
+  are installed, the browser's own recognizer otherwise.
 - Live one-page canvas containing summary, requirements, decisions, gaps,
-  process flows, and metrics.
-- Copilot questions targeted at actors, data, volumes, exceptions, NFRs, and
-  acceptance criteria.
-- Pause/resume and analyst pin/edit/dismiss/asked/answered/parked controls.
+  process maps, and metrics — shareable on the room's screen as it fills in.
+- Cross-functional process maps in swimlanes, kept separate for the current
+  (as-is) and future (to-be) state, alongside the charts the discussion
+  supports.
+- Copilot questions targeted at actors, data, volumes, exceptions, NFRs,
+  acceptance, process, scope, and platform fit. Questions mark themselves as
+  asked and answered as the conversation covers them; the analyst can park
+  anything not worth pursuing, and the analyst's judgement always wins.
+- Gaps, conflicts, and platform-fit concerns on a watch list, with both sides
+  of a contradiction cited.
+- Pause and resume mid-session, or stop and resume days later — a workshop that
+  runs across several sittings keeps one continuous transcript.
 
 ### Transcript import
 
@@ -33,17 +58,41 @@ knowledge and consent.
 
 ### Delivery
 
-- BRD preview plus Markdown and styled Word/DOCX exports.
+- A BABOK-structured BRD in two variants from one analysis: a **detailed**
+  working document and a short **executive summary**. Both in preview,
+  Markdown, and styled Word. The detailed variant is deliberately held to a
+  medium depth — a one-hour workshop should not produce a fifty-page report.
+- Both variants carry the as-is and to-be process maps, a gap analysis, a
+  platform-fit section where a platform was named, and a traceability matrix
+  linking every requirement to its epic, stories, open questions, and
+  transcript evidence.
 - The BRD Word download embeds the process diagrams rendered on the canvas as
   images (with caption and evidence); sessions without rendered diagrams keep
   the text-only diagram references.
-- Epics and user stories with acceptance criteria and source evidence.
+- Epics and stories in the format the team works in — user stories, BDD
+  scenarios, a test-first (TDD) specification, job stories, or technical
+  enablers — with acceptance criteria and source evidence. Regenerating in a
+  different format keeps every requirement and evidence link.
 - Backlog file exports: a styled Word backlog document (per-epic sections,
   Given/When/Then tables, requirement and timestamp traceability) and a flat
   CSV with one row per epic and story for spreadsheet or tracker import.
 - Analyst edit, merge, and delete controls that persist across regeneration.
 - Jira preview and idempotent Jira Cloud REST export. Re-export updates the
   issues recorded for the session rather than creating duplicates.
+
+### Session history
+
+- Every session listed with what it captured and generated, searchable and
+  filterable by tag.
+- Rename and retag a session, reopen it to review the transcript, canvas, BRD,
+  and backlog, or resume it to keep recording into the same transcript.
+
+## Hosted quick start (Vercel)
+
+Import this repository in the Vercel dashboard, set `REQPILOT_PROVIDER` and the
+matching API key, and link an Upstash Redis store so sessions persist. Full
+steps, including what the hosted build cannot do, are in
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## Windows quick start
 
