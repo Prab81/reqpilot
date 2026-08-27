@@ -1,0 +1,13 @@
+.venv/
+data/
+models/
+tests/
+docs/
+scripts/
+wheelhouse/
+build/
+dist/
+*.md
+run_mac.sh
+run_windows.bat
+requirements.txt

@@ -1,0 +1,52 @@
+name: Deploy to Vercel
+
+# Optional automation for the hosted build. The Vercel dashboard's "Import
+# Git Repository" flow does the same thing with no secrets to configure; this
+# workflow exists for teams that would rather deploy from CI.
+#
+# Requires three repository secrets, all from the Vercel dashboard:
+#   VERCEL_TOKEN       Account Settings -> Tokens
+#   VERCEL_ORG_ID      Project Settings -> General
+#   VERCEL_PROJECT_ID  Project Settings -> General
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Skip cleanly on forks and on repositories that have not set the secrets,
+    # rather than failing every push with a confusing credentials error.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.repository_owner != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for deployment credentials
+        id: credentials
+        run: |
+          if [ -n "${{ secrets.VERCEL_TOKEN }}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::VERCEL_TOKEN is not set; skipping deployment."
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.credentials.outputs.configured == 'true'
+        with:
+          node-version: '22'
+
+      - name: Deploy
+        if: steps.credentials.outputs.configured == 'true'
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          npx --yes vercel@latest pull --yes --environment=production \
+            --token="${{ secrets.VERCEL_TOKEN }}"
+          npx --yes vercel@latest build --prod --token="${{ secrets.VERCEL_TOKEN }}"
+          npx --yes vercel@latest deploy --prebuilt --prod \
+            --token="${{ secrets.VERCEL_TOKEN }}" > deployment-url.txt
+          echo "Deployed to $(cat deployment-url.txt)" >> "$GITHUB_STEP_SUMMARY"
