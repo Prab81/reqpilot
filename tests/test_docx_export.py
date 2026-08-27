@@ -52,7 +52,7 @@ def test_docx_export_contains_all_requirements_and_timestamp_evidence(tmp_path) 
     for requirement in pass2_state()["requirements"]:
         assert requirement["id"] in table_text
         assert requirement["text"] in table_text
-    assert "00:08 (U2)" in table_text
+    assert "[00:08]" in table_text
     assert "U30" in table_text and "04:01-04:08" in table_text
 
 
@@ -90,7 +90,7 @@ def test_docx_degrades_to_deterministic_content_when_provider_fails(tmp_path) ->
     table_text = "\n".join(cell.text for table in document.tables for row in table.rows for cell in row.cells)
     assert path.stat().st_size > 10_000
     assert "R14" in table_text
-    assert "03:53 (U29)" in table_text
+    assert "[03:53]" in table_text
 
 
 def test_docx_embeds_valid_diagram_png_with_caption_and_evidence(tmp_path) -> None:
@@ -104,7 +104,7 @@ def test_docx_embeds_valid_diagram_png_with_caption_and_evidence(tmp_path) -> No
     assert len(document.inline_shapes) == 1
     text = "\n".join(p.text for p in document.paragraphs)
     assert "Loan application processing flow" in text
-    assert "Evidence 00:08 (U2)" in text  # caption evidence line under the image
+    assert "Evidence [00:08]" in text  # caption evidence line under the image
 
 
 def test_docx_falls_back_to_text_line_for_invalid_diagram_payloads(tmp_path) -> None:
@@ -121,7 +121,7 @@ def test_docx_falls_back_to_text_line_for_invalid_diagram_payloads(tmp_path) -> 
         document = Document(path)
         assert len(document.inline_shapes) == 0
         text = "\n".join(p.text for p in document.paragraphs)
-        assert "Loan application processing flow - evidence" in text
+        assert "Loan application processing flow — evidence" in text
 
 
 def test_brd_docx_post_route_embeds_images_and_survives_garbage(tmp_path) -> None:
@@ -142,7 +142,7 @@ def test_brd_docx_post_route_embeds_images_and_survives_garbage(tmp_path) -> Non
     document = Document(io.BytesIO(garbage.content))
     assert len(document.inline_shapes) == 0
     text = "\n".join(p.text for p in document.paragraphs)
-    assert "Loan application processing flow - evidence" in text
+    assert "Loan application processing flow — evidence" in text
 
     # The bare GET contract is unchanged: no body, text-only diagram line.
     plain = client.get(f"/api/session/{sid}/brd.docx")

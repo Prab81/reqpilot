@@ -127,7 +127,10 @@ class IntelligenceEngine:
         suppressed = _suppressed_descriptions(overrides, previous_state)
 
         system, user = prompts.build_analysis_prompt(
-            previous_state, new, context, suppressed)
+            previous_state, new, context, suppressed,
+            settings=self.store.load_settings(session_id),
+            context_documents=self.store.load_context_documents(session_id),
+        )
         try:
             raw = self.provider.complete_json(system, user, prompts.STATE_SCHEMA_HINT)
         except ProviderError:
@@ -137,6 +140,7 @@ class IntelligenceEngine:
         problems.extend(stabilize_state_ids(
             state, previous_state, high_water=track.id_high_water))
         _add_dropped_diagram_gaps(state, previous_state, problems)
+        reconcile_question_statuses(state, previous_state)
         _apply_overrides(state, previous_state, overrides)
 
         rev += 1
@@ -150,8 +154,90 @@ class IntelligenceEngine:
         track.problems = problems
         return state
 
+    # -- baseline pass ------------------------------------------------------------
+
+    def baseline(self, session_id: str) -> dict[str, Any] | None:
+        """Seed the canvas from the pre-session briefing documents.
+
+        The workshop then starts from a baseline the room can react to instead
+        of a blank canvas. Baseline requirements carry no transcript evidence,
+        so the analysis watermark is deliberately left untouched: the first
+        live pass still sees every utterance.
+        """
+        documents = self.store.load_context_documents(session_id)
+        if not documents:
+            return None
+        track = self._track(session_id)
+        previous_state, rev = self.store.load_state(session_id)
+        overrides = self.store.load_overrides(session_id)
+
+        system, user = prompts.build_baseline_prompt(
+            documents,
+            settings=self.store.load_settings(session_id),
+            previous_state=previous_state,
+        )
+        try:
+            raw = self.provider.complete_json(
+                system, user, prompts.STATE_SCHEMA_HINT, max_tokens=8192)
+        except ProviderError:
+            return None
+
+        state, problems = validate_state(raw)
+        problems.extend(stabilize_state_ids(
+            state, previous_state, high_water=track.id_high_water))
+        # Nothing has been said in the room yet, so no baseline item may claim
+        # transcript evidence even if the provider invented some.
+        known_ids = {u.id for u in self.store.load_utterances(session_id)}
+        for key in ("requirements", "decisions", "diagrams", "metrics", "gaps"):
+            for item in state[key]:
+                item["evidence_utterances"] = [
+                    uid for uid in item.get("evidence_utterances", []) if uid in known_ids
+                ]
+        for requirement in state["requirements"]:
+            if not requirement["evidence_utterances"]:
+                requirement["source"] = "context"
+        _add_dropped_diagram_gaps(state, previous_state, problems)
+        _apply_overrides(state, previous_state, overrides)
+
+        rev += 1
+        self.store.snapshot_state(session_id, state, rev,
+                                  id_high_water=track.id_high_water)
+        track.problems = problems
+        return state
+
 
 # -- override application (module-level: reused by server on manual override) --
+
+
+QUESTION_RANK = {"suggested": 0, "asked": 1, "answered": 2}
+
+
+def reconcile_question_statuses(state: dict[str, Any],
+                                previous_state: dict[str, Any]) -> None:
+    """Let the model advance question status, but never walk it backwards.
+
+    The model marks a question "asked" once the room actually put it, and
+    "answered" once the transcript contains the answer, so the analyst is not
+    forced to keep the copilot's queue tidy by hand. Two guarantees protect
+    the analyst's own bookkeeping: status only moves forward along
+    suggested -> asked -> answered, and a parked question stays parked until
+    the analyst un-parks it.
+    """
+    previous_by_id = {
+        item.get("id"): item
+        for item in previous_state.get("open_questions", [])
+        if isinstance(item, dict)
+    }
+    for question in state["open_questions"]:
+        prior = previous_by_id.get(question.get("id"))
+        if prior is None:
+            continue
+        was = str(prior.get("status", "suggested"))
+        now = str(question.get("status", "suggested"))
+        if was == "parked":
+            question["status"] = "parked"
+        elif QUESTION_RANK.get(now, 0) < QUESTION_RANK.get(was, 0):
+            question["status"] = was
 
 
 def _suppressed_descriptions(overrides: list[dict[str, Any]],

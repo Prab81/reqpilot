@@ -17,7 +17,20 @@ def test_fixture_state_validates_without_loss() -> None:
     source = pass1_state()
     clean, problems = validate_state(source)
     assert problems == []
-    assert clean == source
+    # Validation only adds the defaulted classification fields; nothing the
+    # provider supplied is dropped or rewritten.
+    for key, items in clean.items():
+        if key in {"title", "summary"}:
+            assert items == source[key]
+            continue
+        assert len(items) == len(source[key])
+        for cleaned, original in zip(items, source[key]):
+            # Mermaid is re-emitted one statement per line without indentation.
+            comparable = {k: v for k, v in original.items() if k != "mermaid"}
+            assert comparable.items() <= cleaned.items()
+            if "mermaid" in original:
+                assert valid_mermaid(cleaned["mermaid"])
+    assert all(r["source"] == "transcript" for r in clean["requirements"])
 
 
 def test_validation_drops_unsafe_items_and_sanitizes_evidence() -> None:
@@ -127,10 +140,45 @@ def test_mermaid_normalizer_rejects_source_with_no_valid_edges() -> None:
     assert normalize_mermaid('flowchart TD\nC -->|Missing target"]') is None
 
 
+def test_swimlane_subgraphs_are_normalized_and_kept() -> None:
+    normalized = normalize_mermaid(
+        "flowchart LR\n"
+        "subgraph Customer\n"
+        "A[Submit application] --> B{Documents complete?}\n"
+        "end\n"
+        'subgraph "Operations team"\n'
+        "B -->|No| C[Chase documents]\n"
+        "end"
+    )
+    assert normalized is not None
+    assert normalized.splitlines()[0] == "flowchart LR"
+    assert 'subgraph lane1["Customer"]' in normalized
+    assert 'subgraph lane2["Operations team"]' in normalized
+    assert normalized.count("end") == 2
+    assert valid_mermaid(normalized)
+
+
+def test_unbalanced_and_empty_swimlanes_are_repaired() -> None:
+    normalized = normalize_mermaid(
+        'flowchart TD\nsubgraph "Empty lane"\nend\n'
+        'subgraph "Open lane"\nA["Start"] --> B["Done"]'
+    )
+    assert normalized == (
+        'flowchart TD\nsubgraph lane2["Open lane"]\nA["Start"] --> B["Done"]\nend'
+    )
+
+
+def test_nested_swimlanes_are_rejected() -> None:
+    assert not valid_mermaid(
+        'flowchart TD\nsubgraph a["Outer"]\nsubgraph b["Inner"]\n'
+        'A["x"] --> B["y"]\nend\nend'
+    )
+
+
 @pytest.mark.parametrize("source", [
     'flowchart TD\nA["Start"] -->|javascript:alert(1)| B["Done"]\nclick A evil',
     'flowchart TD\nA["Start"] -->|Yes| B["Done"]; style A fill:red',
-    'flowchart TD\nA["Start"] -->|Yes| B["Done"]\nsubgraph hidden',
+    'flowchart TD\nA["Start"] -->|Yes| B["Done"]\nlinkStyle 0 stroke:red',
     'flowchart TD\nA["<script>alert(1)</script>"] --> B["Done"]',
 ])
 def test_mermaid_normalizer_never_repairs_unsafe_constructs(source: str) -> None:

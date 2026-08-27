@@ -223,30 +223,68 @@ _PASS_2_STATE: dict[str, Any] = {
 
 _BRD_NARRATIVE: dict[str, Any] = {
     "title": "BRD — Consumer Loan Application Processing",
-    "context": (
+    "executive_summary": [
+        "Manual PDF intake and re-keying is replaced by direct capture from a shared "
+        "web and branch form.",
+        "Underwriters get a single age-ordered work queue supporting the bank's "
+        "24-hour decision standard.",
+        "Auto-approval for under-$50k applications above a 700 score is agreed in "
+        "principle but conflicts with the compliance sign-off rule (X3).",
+    ],
+    "business_need": (
         "The bank receives about 1,200 consumer loan applications per month, roughly 70% "
         "through the website, with volume roughly doubling at month-end. Applications currently "
         "arrive as PDF attachments in a shared inbox and are re-keyed by the operations team "
         "into the core banking system, a process described as slow and error-prone.\n\n"
-        "This initiative replaces the manual intake with direct capture from a shared web/branch "
-        "form, gives underwriters a single age-ordered work queue, and supports the bank's "
-        "24-hour decision standard for standard applications."
+        "Re-keying is the bottleneck behind missed decision targets at month-end and is the "
+        "source of the data-quality complaints raised by underwriting."
     ),
-    "stakeholders": [
-        {"name": "Applicants", "interest": "Fast decisions, status visibility online, and notifications at every status change."},
-        {"name": "Operations team", "interest": "Elimination of PDF re-keying; alerts when bureau retries need attention."},
-        {"name": "Underwriters", "interest": "A single work queue ordered by application age."},
-        {"name": "Senior underwriting team (4 people)", "interest": "Owns the manual review queue for incomplete applications."},
-        {"name": "Credit officers / Compliance", "interest": "Sign-off on approvals; adverse action notices; audit trail."},
-        {"name": "Management", "interest": "Weekly dashboard of volumes and approval rates by channel."},
+    "objectives": [
+        {"objective": "Decide standard applications within 24 hours",
+         "measure": "Percentage of standard applications decided inside one business day"},
+        {"objective": "Eliminate manual re-keying of application data",
+         "measure": "Applications requiring manual data entry falls to zero"},
     ],
-    "current_process": (
+    "scope_in": [
+        "Direct intake from the website and the branch form",
+        "Single age-ordered underwriting queue",
+        "Automatic adverse action notices on decline",
+    ],
+    "scope_out": [
+        "Replacement of the core banking system",
+        "Commercial lending applications",
+    ],
+    "stakeholders": [
+        {"name": "Applicants", "role": "Customer",
+         "interest": "Fast decisions, status visibility online, notifications at every status change.",
+         "involvement": "informed"},
+        {"name": "Operations team", "role": "Application intake",
+         "interest": "Elimination of PDF re-keying; alerts when bureau retries need attention.",
+         "involvement": "contributor"},
+        {"name": "Underwriters", "role": "Credit assessment",
+         "interest": "A single work queue ordered by application age.",
+         "involvement": "contributor"},
+        {"name": "Senior underwriting team", "role": "Manual review",
+         "interest": "Owns the manual review queue for incomplete applications.",
+         "involvement": "consulted"},
+        {"name": "Credit officers / Compliance", "role": "Approval and control",
+         "interest": "Sign-off on approvals; adverse action notices; audit trail.",
+         "involvement": "decision maker"},
+        {"name": "Management", "role": "Sponsor",
+         "interest": "Weekly dashboard of volumes and approval rates by channel.",
+         "involvement": "decision maker"},
+    ],
+    "current_state": (
         "Applications arrive via a branch or the website and land in a shared inbox as PDF "
         "attachments. An operations team member re-keys applicant details into the core banking "
         "system and orders an Experian credit report. When the report returns, an underwriter "
         "reviews the file and approves, declines, or requests more documents."
     ),
-    "future_process": (
+    "current_state_pain": [
+        "Every application is re-keyed by hand from a PDF.",
+        "No single queue, so the oldest applications are not worked first.",
+    ],
+    "future_state": (
         "Website applications flow directly from the online form; branch staff use the same "
         "intake form for paper applications. Complete applications with a credit report proceed "
         "to underwriting via a single age-ordered queue; under-$50k applications with a score "
@@ -255,6 +293,21 @@ _BRD_NARRATIVE: dict[str, Any] = {
         "with an automatic email to the applicant listing missing documents. Declines trigger "
         "the adverse action notice automatically."
     ),
+    "gap_analysis": [
+        {"area": "Application intake", "current": "PDF in a shared inbox, re-keyed by hand",
+         "future": "Structured capture from one shared form",
+         "change": "Build the shared intake form and its core banking integration"},
+        {"area": "Work allocation", "current": "Ad hoc from the inbox",
+         "future": "Single age-ordered queue",
+         "change": "Introduce the queue and its ordering rule"},
+    ],
+    "business_rules": [
+        "Applications under $50,000 with a credit score above 700 are auto-approved.",
+    ],
+    "data_requirements": [
+        "Applicant details captured once at intake and reused downstream.",
+        "Experian credit report stored against the application.",
+    ],
     "non_functional": [
         "Decision within 24 hours for standard applications.",
         "Capacity for month-end spikes of roughly double the average volume.",
@@ -265,6 +318,25 @@ _BRD_NARRATIVE: dict[str, Any] = {
         "The core banking system remains and exposes integration points for intake and status updates (U9).",
         "Experian remains the sole credit bureau (U17).",
         "The senior underwriting team of four can absorb the manual review queue volume (U20).",
+    ],
+    "constraints": [
+        "The core banking system cannot be modified within this initiative.",
+    ],
+    "dependencies": [
+        "Experian interface availability for credit report retrieval.",
+    ],
+    "risks": [
+        {"risk": "The auto-approval rule conflicts with mandatory compliance sign-off.",
+         "impact": "high",
+         "mitigation": "Resolve with Compliance before build starts."},
+    ],
+    "glossary": [
+        {"term": "Adverse action notice",
+         "definition": "The regulatory notice sent to an applicant on decline."},
+    ],
+    "next_steps": [
+        "Confirm the auto-approval versus compliance sign-off conflict with Compliance.",
+        "Agree the manual review queue service level with senior underwriting.",
     ],
 }
 
