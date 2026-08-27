@@ -10,6 +10,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from src.delivery import formats
+
 
 class DeliveryValidationError(ValueError):
     """Raised when a delivery package or edit is structurally invalid."""
@@ -24,12 +26,14 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def empty_package(title: str = "") -> dict[str, Any]:
+def empty_package(title: str = "",
+                  story_format: str = formats.DEFAULT_FORMAT) -> dict[str, Any]:
     return {
         "version": 1,
         "revision": 0,
         "generated_at": utc_now(),
         "title": title,
+        "format": formats.resolve(story_format).key,
         "epics": [],
         "stories": [],
         "high_water": {"epics": 0, "stories": 0},
@@ -83,6 +87,7 @@ def build_package(
     requirement_ids: set[str],
     utterance_ids: set[int],
     previous: dict[str, Any] | None = None,
+    story_format: str = formats.DEFAULT_FORMAT,
 ) -> tuple[dict[str, Any], list[str]]:
     """Validate provider output and assign stable local IDs.
 
@@ -91,7 +96,8 @@ def build_package(
     """
     if not isinstance(response, dict):
         raise DeliveryValidationError("story response must be a JSON object")
-    previous = previous or empty_package(title)
+    spec = formats.resolve(story_format)
+    previous = previous or empty_package(title, spec.key)
     problems: list[str] = []
     prior_epics = [i for i in previous.get("epics", []) if isinstance(i, dict)]
     prior_stories = [i for i in previous.get("stories", []) if isinstance(i, dict)]
@@ -158,9 +164,18 @@ def build_package(
         as_a = _text(raw.get("as_a"))
         i_want = _text(raw.get("i_want"))
         so_that = _text(raw.get("so_that"))
+        narrative = _text(raw.get("narrative"))
         epic_ref = provider_epic_map.get(_text(raw.get("epic_id")), _text(raw.get("epic_id")))
-        if not story_title or not as_a or not i_want or not so_that or epic_ref not in valid_epics:
-            problems.append(f"stories/{index}: title, story sentence, and valid epic_id are required")
+        has_role = bool(as_a and i_want and so_that)
+        if has_role and not narrative:
+            narrative = f"As a {as_a}, I want {i_want}, so that {so_that}."
+        # Every format needs a title, an epic, and a sentence. Only the
+        # role-based formats also insist on as_a/i_want/so_that.
+        if not story_title or epic_ref not in valid_epics or not narrative or (
+                spec.requires_role_fields and not has_role):
+            problems.append(
+                f"stories/{index}: title, {spec.label.lower()} sentence, and a valid "
+                "epic_id are required")
             continue
         reqs = _unique_strings(raw.get("requirement_ids"), requirement_ids)
         evidence = _unique_ints(raw.get("evidence_utterances"), utterance_ids)
@@ -171,10 +186,17 @@ def build_package(
                 if not isinstance(criterion, dict):
                     continue
                 given, when, then = (_text(criterion.get(k)) for k in ("given", "when", "then"))
-                if given and when and then:
-                    item = {"given": given, "when": when, "then": then}
-                    if item not in criteria:
-                        criteria.append(item)
+                if not (given and when and then):
+                    continue
+                item = {"given": given, "when": when, "then": then}
+                if spec.names_criteria and _text(criterion.get("name")):
+                    item["name"] = _text(criterion.get("name"))
+                if spec.typed_criteria:
+                    test_type = _text(criterion.get("test_type")).lower()
+                    item["test_type"] = (test_type if test_type in formats.TEST_TYPES
+                                         else "unit")
+                if item not in criteria:
+                    criteria.append(item)
         if not criteria:
             problems.append(f"stories/{index}: at least one Given/When/Then criterion is required")
             continue
@@ -214,6 +236,7 @@ def build_package(
             "as_a": as_a,
             "i_want": i_want,
             "so_that": so_that,
+            "narrative": narrative,
             "acceptance_criteria": output_criteria,
             "requirement_ids": reqs,
             "evidence_utterances": evidence,
@@ -228,6 +251,7 @@ def build_package(
         "revision": int(previous.get("revision", 0)),
         "generated_at": utc_now(),
         "title": _text(response.get("title")) or title,
+        "format": spec.key,
         "epics": epics,
         "stories": stories,
         "high_water": {"epics": epic_high, "stories": story_high},
@@ -249,12 +273,21 @@ def validate_package(package: dict[str, Any]) -> None:
     story_ids = [s.get("id") for s in stories if isinstance(s, dict)]
     if len(story_ids) != len(stories) or len(set(story_ids)) != len(story_ids) or not all(STORY_RE.fullmatch(str(i)) for i in story_ids):
         raise DeliveryValidationError("story IDs must be unique US<n> values")
+    spec = formats.resolve(package.get("format"))
     for story in stories:
         if story.get("epic_id") not in set(epic_ids):
             raise DeliveryValidationError(f"story {story.get('id')} references an unknown epic")
-        for field in ("title", "as_a", "i_want", "so_that"):
+        required = ["title"]
+        if spec.requires_role_fields:
+            required += ["as_a", "i_want", "so_that"]
+        for field in required:
             if not _text(story.get(field)):
                 raise DeliveryValidationError(f"story {story.get('id')} has an empty {field}")
+        # story_narrative() deliberately falls back to the title so a stored
+        # package always displays; persistence needs the stricter check that a
+        # real sentence was actually written.
+        if not (_text(story.get("narrative")) or formats.role_sentence(story)):
+            raise DeliveryValidationError(f"story {story.get('id')} has no narrative")
         criteria = story.get("acceptance_criteria")
         if not isinstance(criteria, list) or not criteria:
             raise DeliveryValidationError(f"story {story.get('id')} needs acceptance criteria")

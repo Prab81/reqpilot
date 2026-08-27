@@ -4,9 +4,10 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from src.delivery import formats
 from src.delivery.models import DeliveryValidationError, build_package, validate_package
 from src.delivery.repository import DeliveryRepository
-from src.delivery.story_prompts import STORY_SCHEMA_HINT, build_story_prompt
+from src.delivery.story_prompts import build_story_prompt, schema_hint
 from src.intelligence.providers import LlmProvider
 from src.sessions.store import SessionStore
 
@@ -18,19 +19,38 @@ class StoryService:
         self.provider = provider
         self.repo = repo or DeliveryRepository(store)
 
-    def generate(self, session_id: str) -> dict[str, Any]:
+    def generate(self, session_id: str,
+                 story_format: str | None = None) -> dict[str, Any]:
+        """Generate the backlog in one of the supported story formats.
+
+        The format defaults to the session's configured one. Regenerating in a
+        different format keeps the same requirement and evidence links, so a
+        team can switch how the backlog reads without losing traceability;
+        previously generated stories are only reused as ID anchors when the
+        format is unchanged.
+        """
         session = self.store.load_session(session_id)
-        previous = self.repo.load(session_id) if self.repo.exists(session_id) else None
-        system, user = build_story_prompt(session["state"], session["utterances"], previous)
-        response = self.provider.complete_json(system, user, STORY_SCHEMA_HINT, max_tokens=8192)
+        settings = session.get("settings") or {}
+        spec = formats.resolve(story_format or settings.get("story_format"))
+        stored = self.repo.load(session_id) if self.repo.exists(session_id) else None
+        previous = stored if stored and formats.resolve(
+            stored.get("format")).key == spec.key else None
+        system, user = build_story_prompt(session["state"], session["utterances"],
+                                          previous, story_format=spec.key)
+        response = self.provider.complete_json(
+            system, user, schema_hint(spec.key), max_tokens=8192)
         package, problems = build_package(
             response,
             title=session["state"].get("title", "") or session["meta"].get("title", ""),
             requirement_ids={str(r.get("id")) for r in session["state"].get("requirements", [])},
             utterance_ids={u.id for u in session["utterances"]},
             previous=previous,
+            story_format=spec.key,
         )
         package = self.repo.save(session_id, package)
+        if story_format and story_format != settings.get("story_format"):
+            self.store.update_meta(session_id,
+                                   settings_patch={"story_format": spec.key})
         return {"package": package, "warnings": problems}
 
     def get(self, session_id: str) -> dict[str, Any]:
@@ -48,7 +68,12 @@ class StoryService:
     def update_story(self, session_id: str, story_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         package = copy.deepcopy(self.repo.load(session_id))
         story = _find(package["stories"], story_id, "story")
-        _apply_text_patch(story, patch, {"title", "as_a", "i_want", "so_that"})
+        _apply_text_patch(story, patch, {"title", "as_a", "i_want", "so_that", "narrative"})
+        # Editing the actor or the value must not leave a stale sentence behind.
+        if "narrative" not in patch and {"as_a", "i_want", "so_that"} & set(patch):
+            refreshed = formats.role_sentence(story)
+            if refreshed:
+                story["narrative"] = refreshed
         if "epic_id" in patch:
             if patch["epic_id"] not in {e["id"] for e in package["epics"]}:
                 raise DeliveryValidationError("unknown epic_id")
@@ -57,7 +82,9 @@ class StoryService:
             if field in patch:
                 story[field] = _dedupe_list(patch[field], field)
         if "acceptance_criteria" in patch:
-            story["acceptance_criteria"] = _edited_criteria(story_id, patch["acceptance_criteria"])
+            story["acceptance_criteria"] = _edited_criteria(
+                story_id, patch["acceptance_criteria"],
+                formats.resolve(package.get("format")))
         validate_package(package)
         return self.repo.save(session_id, package)
 
@@ -126,7 +153,8 @@ def _dedupe_list(value: Any, field: str) -> list[Any]:
     return result
 
 
-def _edited_criteria(story_id: str, value: Any) -> list[dict[str, str]]:
+def _edited_criteria(story_id: str, value: Any,
+                     spec: formats.StoryFormat) -> list[dict[str, str]]:
     if not isinstance(value, list) or not value:
         raise DeliveryValidationError("acceptance_criteria must be a non-empty list")
     result: list[dict[str, str]] = []
@@ -138,6 +166,12 @@ def _edited_criteria(story_id: str, value: Any) -> list[dict[str, str]]:
         fields = {key: str(raw.get(key, "")).strip() for key in ("given", "when", "then")}
         if not all(fields.values()):
             raise DeliveryValidationError("acceptance criteria require given, when, and then")
+        if spec.names_criteria and str(raw.get("name", "")).strip():
+            fields["name"] = str(raw["name"]).strip()
+        if spec.typed_criteria:
+            test_type = str(raw.get("test_type", "")).strip().lower()
+            fields["test_type"] = (test_type if test_type in formats.TEST_TYPES
+                                   else "unit")
         candidate = str(raw.get("id", ""))
         if candidate.startswith(f"{story_id}-AC") and candidate not in used:
             ac_id = candidate

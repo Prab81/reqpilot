@@ -19,12 +19,22 @@ class AsrEngine:
         *,
         decoder: UtteranceDecoder | None = None,
         vad_factory: Callable[[Callable[[VadEvent], None]], EnergyVAD] | None = None,
+        first_utterance_id: int = 1,
+        time_offset: float = 0.0,
     ) -> None:
+        """`first_utterance_id` and `time_offset` continue a resumed session.
+
+        A workshop that runs over several sittings keeps one transcript, so a
+        resumed capture must carry on from the last utterance id and the elapsed
+        clock rather than restarting at U1 / 00:00 and colliding with the
+        evidence references already recorded in the canvas.
+        """
         self._on_partial = on_partial
         self._on_final = on_final
         self._decoder = decoder or UtteranceDecoder()
         self._lock = RLock()
-        self._next_id = 1
+        self._next_id = max(1, int(first_utterance_id))
+        self._time_offset = max(0.0, float(time_offset))
         self._current_id: int | None = None
         self._t0 = 0.0
         factory = vad_factory or (lambda callback: EnergyVAD(callback))
@@ -46,7 +56,7 @@ class AsrEngine:
             self._decoder.reset()
             self._current_id = self._next_id
             self._next_id += 1
-            self._t0 = event.t0
+            self._t0 = self._time_offset + event.t0
             return
         if isinstance(event, SegmentAudio):
             if self._current_id is None:
@@ -62,6 +72,6 @@ class AsrEngine:
             self._on_final(Utterance(
                 id=utterance_id,
                 t0=self._t0,
-                t1=max(self._t0, event.t1),
+                t1=max(self._t0, self._time_offset + event.t1),
                 text=text,
             ))

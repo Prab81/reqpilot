@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from src.delivery import formats
 from src.delivery.models import DeliveryValidationError
 from src.delivery.repository import DeliveryRepository
 
@@ -166,7 +167,7 @@ class JiraSyncService:
             parent = issue_map.get(story["epic_id"], {}).get("key")
             if not parent:
                 raise JiraError(f"cannot sync {story['id']}: epic {story['epic_id']} has no Jira key")
-            fields = self._story_fields(story, parent)
+            fields = self._story_fields(story, parent, formats.resolve(package.get("format")))
             results.append(self._apply(story["id"], "story", fields, issue_map, session_id, mapping))
         return {
             "dry_run": False,
@@ -204,7 +205,7 @@ class JiraSyncService:
             operations.append(self._planned(epic["id"], "epic", fields, issues.get(epic["id"])))
         for story in package["stories"]:
             parent = issues.get(story["epic_id"], {}).get("key") or f"{{{{{story['epic_id']}.key}}}}"
-            fields = self._story_fields(story, parent)
+            fields = self._story_fields(story, parent, formats.resolve(package.get("format")))
             operations.append(self._planned(story["id"], "story", fields, issues.get(story["id"])))
         return operations
 
@@ -252,16 +253,14 @@ class JiraSyncService:
             "description": _adf(body),
         }
 
-    def _story_fields(self, story: dict[str, Any], parent_key: str) -> dict[str, Any]:
+    def _story_fields(self, story: dict[str, Any], parent_key: str,
+                      spec: formats.StoryFormat) -> dict[str, Any]:
         body = [
-            f"As a {story['as_a']}, I want {story['i_want']}, so that {story['so_that']}.",
-            "Acceptance criteria:",
+            formats.story_narrative(story, spec.key),
+            f"{spec.criteria_label}:",
         ]
         for criterion in story["acceptance_criteria"]:
-            body.append(
-                f"{criterion['id']}: Given {criterion['given']}; "
-                f"when {criterion['when']}; then {criterion['then']}."
-            )
+            body.append(f"{criterion['id']}: {formats.criterion_line(criterion, spec)}")
         body += _traceability_lines(story)
         return {
             "project": {"key": self.client.config.project_key},

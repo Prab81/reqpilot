@@ -27,12 +27,11 @@ from src.delivery.docx_export import (
     _page_field,
     _run,
 )
+from src.delivery import formats
 from src.intelligence.state import Utterance
 
 CSV_HEADER = ["Issue Type", "Key", "Summary", "Description",
               "Acceptance Criteria", "Epic", "Requirements", "Evidence"]
-# ID | Given | When | Then; widths must sum to the shared 9360 DXA content width.
-AC_TABLE_WIDTHS = [1100, 2760, 2740, 2760]
 
 
 def build_stories_docx(package: dict[str, Any], meta: dict[str, Any]) -> DocumentObject:
@@ -46,6 +45,7 @@ def build_stories_docx(package: dict[str, Any], meta: dict[str, Any]) -> Documen
     times = {u.id: u.t0 for u in utterances}
     epics = [item for item in package.get("epics", []) if isinstance(item, dict)]
     stories = [item for item in package.get("stories", []) if isinstance(item, dict)]
+    spec = formats.resolve(package.get("format"))
 
     doc = Document()
     _configure_document(doc)
@@ -55,12 +55,14 @@ def build_stories_docx(package: dict[str, Any], meta: dict[str, Any]) -> Documen
     paragraph = doc.add_paragraph(style="Title")
     paragraph.add_run(title)
     paragraph = doc.add_paragraph(style="Subtitle")
-    paragraph.add_run("Epics and user stories with acceptance criteria and transcript traceability")
+    paragraph.add_run(f"Epics and stories in {spec.label} format, with "
+                      f"{spec.criteria_label.lower()} and transcript traceability")
 
     _add_label_value_table(doc, [
         ("Session", str(meta.get("id", ""))),
         ("Started", str(meta.get("meta", {}).get("started", "Not recorded"))),
         ("Backlog revision", str(package.get("revision", 0))),
+        ("Story format", spec.label),
         ("Scope", f"{len(epics)} epic{'s' if len(epics) != 1 else ''} · "
                   f"{len(stories)} user stor{'ies' if len(stories) != 1 else 'y'}"),
     ])
@@ -76,15 +78,16 @@ def build_stories_docx(package: dict[str, Any], meta: dict[str, Any]) -> Documen
             if story.get("epic_id") != epic.get("id"):
                 continue
             _heading(doc, f"{story.get('id', '')} — {_clean(story.get('title')) or 'Untitled story'}", 2)
-            _body(doc, _narrative(story))
+            _body(doc, formats.story_narrative(story, spec.key))
             criteria = [item for item in story.get("acceptance_criteria", []) if isinstance(item, dict)]
             if criteria:
-                rows = [[str(criterion.get("id", "")), _clean(criterion.get("given")),
-                         _clean(criterion.get("when")), _clean(criterion.get("then"))]
-                        for criterion in criteria]
-                _add_table(doc, ["ID", "Given", "When", "Then"], rows, AC_TABLE_WIDTHS)
+                _heading(doc, spec.criteria_label, 3)
+                columns, widths = formats.criteria_columns(spec)
+                _add_table(doc, columns,
+                           [formats.criteria_row(item, spec) for item in criteria],
+                           widths)
             else:
-                _body(doc, "No acceptance criteria were captured.", italic=True)
+                _body(doc, f"No {spec.criteria_label.lower()} were captured.", italic=True)
             _traceability(doc, story, times)
 
     doc.core_properties.title = title
@@ -98,6 +101,7 @@ def stories_csv(package: dict[str, Any]) -> str:
     epics = [item for item in package.get("epics", []) if isinstance(item, dict)]
     stories = [item for item in package.get("stories", []) if isinstance(item, dict)]
     epic_titles = {str(epic.get("id", "")): _clean(epic.get("title")) for epic in epics}
+    spec = formats.resolve(package.get("format"))
 
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")
@@ -113,23 +117,18 @@ def stories_csv(package: dict[str, Any]) -> str:
         epic_label = f"{epic_id}: {epic_titles[epic_id]}" if epic_titles.get(epic_id) else epic_id
         writer.writerow([
             "Story", str(story.get("id", "")), _clean(story.get("title")),
-            _narrative(story), _criteria_sentences(story), epic_label,
+            formats.story_narrative(story, spec.key),
+            _criteria_sentences(story, spec), epic_label,
             _joined(story.get("requirement_ids")), _evidence_ids(story),
         ])
     return buffer.getvalue()
 
 
-def _narrative(story: dict[str, Any]) -> str:
-    return (f"As a {_clean(story.get('as_a'))}, I want {_clean(story.get('i_want'))}, "
-            f"so that {_clean(story.get('so_that'))}.")
-
-
-def _criteria_sentences(story: dict[str, Any]) -> str:
-    sentences = [
-        f"Given {_clean(item.get('given'))} When {_clean(item.get('when'))} Then {_clean(item.get('then'))}"
+def _criteria_sentences(story: dict[str, Any], spec: formats.StoryFormat) -> str:
+    return " | ".join(
+        formats.criterion_line(item, spec)
         for item in story.get("acceptance_criteria", []) if isinstance(item, dict)
-    ]
-    return " | ".join(sentences)
+    )
 
 
 def _joined(values: Any) -> str:

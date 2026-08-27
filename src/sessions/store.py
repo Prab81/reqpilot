@@ -1,22 +1,27 @@
-"""Local session persistence (docs/ARCHITECTURE.md — Session store).
+"""Session persistence (docs/ARCHITECTURE.md — Session store).
 
-Layout, all under data_dir/sessions/<session_id>/:
-    meta.json          {"id", "title", "started", "settings"} (atomic replace)
-    utterances.jsonl   one Utterance JSON per line          (append, flushed)
-    overrides.jsonl    one override dict per line           (append, flushed)
-    context.jsonl      one pre-session briefing doc per line (append, flushed)
-    state.json         {"rev": int, "state": SessionState}  (atomic replace)
+The store speaks in whole documents and delegates where they are kept to a
+:mod:`src.sessions.backends` backend, so the same session, analysis, and
+delivery code runs against a local disk or a hosted key-value store.
 
-Appends flush per line so a crash loses at most the line being written;
-state snapshots are written to a temp file and os.replace'd so readers never
-see a torn file (TS-011-01).
+Documents held per session:
+    meta.json          {"id", "title", "started", "updated", "settings"}
+    utterances.jsonl   one Utterance JSON per line
+    overrides.jsonl    one analyst override per line
+    context.jsonl      one pre-session briefing document per line
+    state.json         {"rev", "state", "analyzed_through", "id_high_water"}
+    brd_narrative.json the cached BRD narrative
+    delivery.json      the generated backlog
+    jira-mapping.json  local id -> Jira issue key
+
+Appends flush per line so a crash loses at most the line being written; whole
+documents are replaced atomically so readers never see a torn file
+(TS-011-01).
 """
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
 import threading
 import time
 import uuid
@@ -25,20 +30,41 @@ from pathlib import Path
 from typing import Any
 
 from src.intelligence.state import Utterance, empty_state
+from src.sessions.backends import (
+    FileBackend,
+    StorageBackend,
+    StorageError,
+    json_lines,
+)
 from src.sessions.settings import MAX_TITLE, merge_settings, normalize_settings
-
 
 # One briefing document is capped so a pasted 200-page policy PDF cannot fill
 # the analysis prompt; the analyst can add several documents instead.
 MAX_CONTEXT_CHARS = 40_000
 
+META = "meta.json"
+STATE = "state.json"
+UTTERANCES = "utterances.jsonl"
+OVERRIDES = "overrides.jsonl"
+CONTEXT = "context.jsonl"
+
+_SESSION_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?")
+_ARTIFACT_NAME = re.compile(r"[a-z0-9_-]+\.json")
+
 
 class SessionStore:
-    def __init__(self, data_dir: Path | str) -> None:
-        self.data_dir = Path(data_dir).resolve()
-        self.sessions_dir = self.data_dir / "sessions"
-        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+    def __init__(self, data_dir: Path | str | None = None, *,
+                 backend: StorageBackend | None = None) -> None:
+        if backend is None:
+            if data_dir is None:
+                raise ValueError("provide a data directory or a storage backend")
+            backend = FileBackend(data_dir)
+        self.backend = backend
         self._lock = threading.RLock()
+        # Retained for the local build, where exports and diagnostics still
+        # address session files by path.
+        self.data_dir = getattr(backend, "data_dir", None)
+        self.sessions_dir = getattr(backend, "sessions_dir", None)
 
     # -- session lifecycle -------------------------------------------------
 
@@ -47,9 +73,8 @@ class SessionStore:
         with self._lock:
             while True:
                 sid = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
-                path = self.sessions_dir / sid
                 try:
-                    path.mkdir(parents=False)
+                    self.backend.create(sid)
                 except FileExistsError:
                     continue
                 break
@@ -61,32 +86,50 @@ class SessionStore:
                 "updated": now,
                 "settings": normalize_settings(settings),
             }
-            self._atomic_write_json(path / "meta.json", meta)
+            self._write_json(sid, META, meta)
         return sid
 
-    def session_dir(self, session_id: str) -> Path:
+    def session_id(self, session_id: str) -> str:
+        """Validate an id from a URL and confirm the session exists."""
         # Session ids come from URLs — refuse anything path-like.
-        if not isinstance(session_id, str) or not re.fullmatch(
-            r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?", session_id
-        ) or ".." in session_id:
+        if (not isinstance(session_id, str) or ".." in session_id
+                or not _SESSION_ID.fullmatch(session_id)):
             raise ValueError(f"invalid session id {session_id!r}")
-        path = self.sessions_dir / session_id
-        if not path.is_dir():
+        if not self.backend.exists(session_id):
             raise KeyError(f"unknown session {session_id!r}")
-        return path
+        return session_id
+
+    def session_dir(self, session_id: str) -> Path:
+        """The on-disk session directory. Filesystem deployments only."""
+        self.session_id(session_id)
+        path = getattr(self.backend, "path", None)
+        if path is None:
+            raise StorageError("this deployment does not store sessions on disk")
+        return path(session_id)
+
+    def scratch_dir(self, session_id: str) -> Path:
+        """A writable directory for transient export files.
+
+        Generated documents are streamed straight back to the browser, so they
+        need somewhere to be written but nowhere to be kept. On a hosted
+        deployment that is the instance's temp space, not the session store.
+        """
+        self.session_id(session_id)
+        path = getattr(self.backend, "path", None)
+        if path is not None:
+            target = path(session_id) / "exports"
+        else:
+            import tempfile
+
+            target = Path(tempfile.gettempdir()) / "reqpilot-exports" / session_id
+        target.mkdir(parents=True, exist_ok=True)
+        return target
 
     # -- metadata and settings -----------------------------------------------
 
     def load_meta(self, session_id: str) -> dict[str, Any]:
         """Full meta record, with settings normalized for older sessions."""
-        path = self.session_dir(session_id) / "meta.json"
-        try:
-            with path.open("r", encoding="utf-8") as fh:
-                meta = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            meta = {}
-        if not isinstance(meta, dict):
-            meta = {}
+        meta = self._read_json(session_id, META) or {}
         meta.setdefault("id", session_id)
         meta.setdefault("title", "")
         meta.setdefault("started", "")
@@ -104,7 +147,7 @@ class SessionStore:
             if settings_patch is not None:
                 meta["settings"] = merge_settings(meta["settings"], settings_patch)
             meta["updated"] = datetime.now(timezone.utc).isoformat()
-            self._atomic_write_json(self.session_dir(session_id) / "meta.json", meta)
+            self._write_json(session_id, META, meta)
         return meta
 
     def load_settings(self, session_id: str) -> dict[str, Any]:
@@ -113,29 +156,17 @@ class SessionStore:
     def write_session_json(self, session_id: str, name: str,
                            document: dict[str, Any]) -> None:
         """Atomically store one derived artifact (a cached BRD narrative)."""
-        if not re.fullmatch(r"[a-z0-9_]+\.json", name):
-            raise ValueError(f"invalid artifact name {name!r}")
-        with self._lock:
-            self._atomic_write_json(self.session_dir(session_id) / name, document)
+        self._write_json(session_id, _artifact(name), document)
 
     def read_session_json(self, session_id: str, name: str) -> dict[str, Any] | None:
         """The stored artifact, or None when absent or unreadable."""
-        if not re.fullmatch(r"[a-z0-9_]+\.json", name):
-            raise ValueError(f"invalid artifact name {name!r}")
-        path = self.session_dir(session_id) / name
-        if not path.is_file():
-            return None
-        try:
-            with path.open("r", encoding="utf-8") as fh:
-                document = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            return None
-        return document if isinstance(document, dict) else None
+        return self._read_json(session_id, _artifact(name))
 
     def delete_session(self, session_id: str) -> None:
         """Remove a session and everything under it."""
         with self._lock:
-            shutil.rmtree(self.session_dir(session_id))
+            self.session_id(session_id)
+            self.backend.delete(session_id)
 
     # -- pre-session context ---------------------------------------------------
 
@@ -156,22 +187,18 @@ class SessionStore:
                 "text": text[:MAX_CONTEXT_CHARS],
                 "added": datetime.now(timezone.utc).isoformat(),
             }
-            self._append_jsonl(self.session_dir(session_id) / "context.jsonl", record)
+            self._append_jsonl(session_id, CONTEXT, record)
         return record
 
     def load_context_documents(self, session_id: str) -> list[dict[str, Any]]:
-        return self._read_jsonl(self.session_dir(session_id) / "context.jsonl")
+        return self._read_jsonl(session_id, CONTEXT)
 
     def delete_context_document(self, session_id: str, document_id: str) -> None:
         """Rewrite the context log without one document (analyst removed it)."""
         with self._lock:
-            path = self.session_dir(session_id) / "context.jsonl"
-            kept = [d for d in self._read_jsonl(path) if d.get("id") != document_id]
-            with path.open("w", encoding="utf-8") as fh:
-                for record in kept:
-                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+            kept = [d for d in self.load_context_documents(session_id)
+                    if d.get("id") != document_id]
+            self._write_jsonl(session_id, CONTEXT, kept)
 
     # -- utterances ----------------------------------------------------------
 
@@ -179,12 +206,10 @@ class SessionStore:
         if not isinstance(utterance, Utterance):
             raise TypeError("utterance must be an Utterance")
         with self._lock:
-            self._append_jsonl(self.session_dir(session_id) / "utterances.jsonl",
-                               utterance.to_json())
+            self._append_jsonl(session_id, UTTERANCES, utterance.to_json())
 
     def load_utterances(self, session_id: str) -> list[Utterance]:
-        return [Utterance.from_json(d) for d in
-                self._read_jsonl(self.session_dir(session_id) / "utterances.jsonl")]
+        return [Utterance.from_json(d) for d in self._read_jsonl(session_id, UTTERANCES)]
 
     def transcript_cursor(self, session_id: str) -> tuple[int, float]:
         """(next utterance id, elapsed seconds) for resuming a saved session.
@@ -194,7 +219,7 @@ class SessionStore:
         clock instead of restarting both at zero and colliding with the
         evidence references already recorded in the canvas.
         """
-        records = self._read_jsonl(self.session_dir(session_id) / "utterances.jsonl")
+        records = self._read_jsonl(session_id, UTTERANCES)
         next_id = 1 + max((int(r.get("id", 0)) for r in records
                            if isinstance(r.get("id"), int)), default=0)
         elapsed = max((float(r.get("t1", 0.0)) for r in records
@@ -211,14 +236,7 @@ class SessionStore:
         if isinstance(rev, bool) or not isinstance(rev, int) or rev < 0:
             raise ValueError("rev must be a non-negative integer")
         with self._lock:
-            path = self.session_dir(session_id) / "state.json"
-            existing: dict[str, Any] = {}
-            if path.is_file():
-                try:
-                    with path.open("r", encoding="utf-8") as fh:
-                        existing = json.load(fh)
-                except (OSError, json.JSONDecodeError):
-                    existing = {}
+            existing = self._read_json(session_id, STATE) or {}
             doc: dict[str, Any] = {"rev": rev, "state": state}
             watermark = (analyzed_through if analyzed_through is not None
                          else existing.get("analyzed_through"))
@@ -228,34 +246,24 @@ class SessionStore:
                 doc["analyzed_through"] = watermark
             if isinstance(counters, dict):
                 doc["id_high_water"] = counters
-            self._atomic_write_json(path, doc)
+            self._write_json(session_id, STATE, doc)
 
     def load_state(self, session_id: str) -> tuple[dict[str, Any], int]:
         """Return (state, rev); (empty_state(), 0) when no snapshot exists yet."""
-        path = self.session_dir(session_id) / "state.json"
-        if not path.is_file():
+        doc = self._read_json(session_id, STATE)
+        if doc is None:
             return empty_state(), 0
-        with path.open("r", encoding="utf-8") as fh:
-            doc = json.load(fh)
         return doc["state"], int(doc["rev"])
 
     def load_analysis_watermark(self, session_id: str) -> int:
         """Highest utterance included in the latest state, or -1 for old snapshots."""
-        path = self.session_dir(session_id) / "state.json"
-        if not path.is_file():
-            return -1
-        with path.open("r", encoding="utf-8") as fh:
-            doc = json.load(fh)
+        doc = self._read_json(session_id, STATE) or {}
         value = doc.get("analyzed_through", -1)
         return value if isinstance(value, int) and not isinstance(value, bool) else -1
 
     def load_id_high_water(self, session_id: str) -> dict[str, int]:
         """Persisted next-ID guards used to avoid reusing retired item IDs."""
-        path = self.session_dir(session_id) / "state.json"
-        if not path.is_file():
-            return {}
-        with path.open("r", encoding="utf-8") as fh:
-            value = json.load(fh).get("id_high_water", {})
+        value = (self._read_json(session_id, STATE) or {}).get("id_high_water", {})
         if not isinstance(value, dict):
             return {}
         return {str(key): number for key, number in value.items()
@@ -267,70 +275,49 @@ class SessionStore:
         if not isinstance(override, dict):
             raise TypeError("override must be an object")
         with self._lock:
-            self._append_jsonl(self.session_dir(session_id) / "overrides.jsonl",
-                               dict(override))
+            self._append_jsonl(session_id, OVERRIDES, dict(override))
 
     def load_overrides(self, session_id: str) -> list[dict[str, Any]]:
-        return self._read_jsonl(self.session_dir(session_id) / "overrides.jsonl")
+        return self._read_jsonl(session_id, OVERRIDES)
 
     # -- listing / loading -------------------------------------------------------
 
     def list_sessions(self) -> list[dict[str, Any]]:
-        """Summaries (id, title, started, duration, utterance_count), newest first."""
+        """History-page summaries, newest first."""
         out: list[dict[str, Any]] = []
-        for path in sorted(self.sessions_dir.iterdir(), reverse=True):
-            if not path.is_dir():
-                continue
-            meta_path = path / "meta.json"
-            if not meta_path.is_file():
-                continue
-            with meta_path.open("r", encoding="utf-8") as fh:
-                meta = json.load(fh)
-            utterances = self._read_jsonl(path / "utterances.jsonl")
-            duration = max((u.get("t1", 0.0) for u in utterances), default=0.0)
-            title = meta.get("title", "")
-            if not title:
-                state_path = path / "state.json"
-                if state_path.is_file():
-                    try:
-                        with state_path.open("r", encoding="utf-8") as fh:
-                            title = json.load(fh).get("state", {}).get("title", "")
-                    except (OSError, json.JSONDecodeError, AttributeError):
-                        title = ""
+        for session_id in self.backend.session_ids():
+            meta = self._read_json(session_id, META)
+            if meta is None:
+                continue  # a session whose creation did not finish
             settings = normalize_settings(meta.get("settings"))
-            requirement_count = 0
-            question_count = 0
-            state_path = path / "state.json"
-            if state_path.is_file():
-                try:
-                    with state_path.open("r", encoding="utf-8") as fh:
-                        snapshot = json.load(fh).get("state", {})
-                    requirement_count = len(snapshot.get("requirements", []) or [])
-                    question_count = len([
-                        q for q in (snapshot.get("open_questions", []) or [])
-                        if q.get("status") in {"suggested", "asked"}
-                    ])
-                except (OSError, json.JSONDecodeError, AttributeError):
-                    pass
+            utterances = self._read_jsonl(session_id, UTTERANCES)
+            duration = max((u.get("t1", 0.0) for u in utterances), default=0.0)
+            snapshot = (self._read_json(session_id, STATE) or {}).get("state", {})
+            if not isinstance(snapshot, dict):
+                snapshot = {}
             out.append({
-                "id": meta["id"],
-                "title": title,
+                "id": meta.get("id", session_id),
+                "title": meta.get("title", "") or snapshot.get("title", ""),
                 "started": meta.get("started", ""),
                 "updated": meta.get("updated", meta.get("started", "")),
                 "duration": duration,
                 "utterance_count": len(utterances),
-                "requirement_count": requirement_count,
-                "open_question_count": question_count,
+                "requirement_count": len(snapshot.get("requirements", []) or []),
+                "open_question_count": len([
+                    q for q in (snapshot.get("open_questions", []) or [])
+                    if isinstance(q, dict) and q.get("status") in {"suggested", "asked"}
+                ]),
                 "tags": settings["tags"],
                 "status": settings["status"],
                 "platform": settings["platform"],
                 "analysis_depth": settings["analysis_depth"],
-                "has_context": (path / "context.jsonl").is_file(),
+                "story_format": settings["story_format"],
+                "has_context": bool(self._read_jsonl(session_id, CONTEXT)),
             })
         return out
 
     def load_session(self, session_id: str) -> dict[str, Any]:
-        """Full session: meta, utterances, latest state+rev, overrides."""
+        """Full session: meta, settings, context, utterances, state+rev, overrides."""
         meta = self.load_meta(session_id)
         state, rev = self.load_state(session_id)
         return {
@@ -344,48 +331,38 @@ class SessionStore:
             "overrides": self.load_overrides(session_id),
         }
 
-    # -- low-level file helpers -----------------------------------------------------
+    # -- document helpers -----------------------------------------------------
 
-    @staticmethod
-    def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
-        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-        with path.open("a+b") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            if size:
-                fh.seek(-1, os.SEEK_END)
-                if fh.read(1) != b"\n":
-                    fh.seek(0, os.SEEK_END)
-                    fh.write(b"\n")
-            fh.seek(0, os.SEEK_END)
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
-
-    @staticmethod
-    def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-        if not path.is_file():
-            return []
-        out: list[dict[str, Any]] = []
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue  # torn final line after a crash — skip, keep the rest
-        return out
-
-    @staticmethod
-    def _atomic_write_json(path: Path, doc: dict[str, Any]) -> None:
-        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            json.dump(doc, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
+    def _read_json(self, session_id: str, name: str) -> dict[str, Any] | None:
+        self.session_id(session_id)
+        text = self.backend.read(session_id, name)
+        if text is None:
+            return None
         try:
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+            document = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        return document if isinstance(document, dict) else None
+
+    def _write_json(self, session_id: str, name: str, document: dict[str, Any]) -> None:
+        self.backend.write(session_id, name,
+                           json.dumps(document, ensure_ascii=False, indent=2))
+
+    def _read_jsonl(self, session_id: str, name: str) -> list[dict[str, Any]]:
+        self.session_id(session_id)
+        return json_lines(self.backend.read(session_id, name))
+
+    def _append_jsonl(self, session_id: str, name: str, record: dict[str, Any]) -> None:
+        self.session_id(session_id)
+        self.backend.append(session_id, name, json.dumps(record, ensure_ascii=False))
+
+    def _write_jsonl(self, session_id: str, name: str,
+                     records: list[dict[str, Any]]) -> None:
+        body = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
+        self.backend.write(session_id, name, body)
+
+
+def _artifact(name: str) -> str:
+    if not _ARTIFACT_NAME.fullmatch(name):
+        raise ValueError(f"invalid artifact name {name!r}")
+    return name

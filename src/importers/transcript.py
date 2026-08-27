@@ -22,6 +22,9 @@ MAX_IMPORT_BYTES = 10 * 1024 * 1024
 MAX_DOCX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 MAX_DOCX_ENTRIES = 2_000
 ALLOWED_EXTENSIONS = {".txt", ".vtt", ".docx"}
+# Pre-session briefing documents are read as prose, not parsed into
+# utterances, so plain-text notes formats are welcome here too.
+ALLOWED_DOCUMENT_EXTENSIONS = ALLOWED_EXTENSIONS | {".md", ".markdown", ".csv"}
 
 
 class TranscriptImportError(ValueError):
@@ -63,8 +66,10 @@ _HTML_TAG_RE = re.compile(r"<[^>]*>")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
-def validate_import_filename(filename: str) -> tuple[str, str]:
+def validate_import_filename(filename: str,
+                             allowed: set[str] | None = None) -> tuple[str, str]:
     """Return a safe basename and extension; reject paths and unsupported types."""
+    allowed = ALLOWED_EXTENSIONS if allowed is None else allowed
     if not isinstance(filename, str):
         raise TranscriptImportError("filename must be a string", status_code=400)
     clean = filename.strip()
@@ -74,13 +79,44 @@ def validate_import_filename(filename: str) -> tuple[str, str]:
             or ".." in Path(clean).parts):
         raise TranscriptImportError("filename must not contain a path", status_code=400)
     extension = Path(clean).suffix.casefold()
-    if extension not in ALLOWED_EXTENSIONS:
-        supported = ", ".join(sorted(ALLOWED_EXTENSIONS))
+    if extension not in allowed:
+        supported = ", ".join(sorted(allowed))
         raise TranscriptImportError(
-            f"unsupported transcript type {extension or '(none)'}; expected {supported}",
+            f"unsupported file type {extension or '(none)'}; expected {supported}",
             status_code=415,
         )
     return clean, extension
+
+
+def extract_document_text(content: bytes | str, filename: str) -> tuple[str, str]:
+    """Read a briefing document as prose: (safe filename, plain text).
+
+    Unlike :func:`import_transcript` this deliberately does not synthesize
+    utterances. A briefing document is background the analyst supplies before
+    the workshop; it must never become transcript evidence.
+    """
+    safe_name, extension = validate_import_filename(
+        filename, ALLOWED_DOCUMENT_EXTENSIONS)
+    byte_size = len(content.encode("utf-8")) if isinstance(content, str) else len(content)
+    if byte_size > MAX_IMPORT_BYTES:
+        raise TranscriptImportError(
+            f"document exceeds the {MAX_IMPORT_BYTES // (1024 * 1024)} MiB limit",
+            status_code=413,
+        )
+    if byte_size == 0:
+        raise TranscriptImportError("document is empty")
+
+    if extension == ".docx":
+        if isinstance(content, str):
+            raise TranscriptImportError(
+                "DOCX documents must be uploaded as a file", status_code=400)
+        text = _extract_docx(content)
+    else:
+        text = content if isinstance(content, str) else _decode_text(content)
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        raise TranscriptImportError("document contains no readable text")
+    return safe_name, text
 
 
 def import_transcript(content: bytes | str, filename: str) -> ImportResult:

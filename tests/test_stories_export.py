@@ -127,11 +127,12 @@ def test_backlog_csv_header_rows_and_crlf_are_exact(tmp_path) -> None:
     assert story_row[1] == "US1"
     assert story_row[3] == ("As a loan operations analyst, I want website applications "
                             "captured automatically, so that applicant details are not re-keyed.")
+    # One criterion sentence shared by the CSV, the Word backlog, and Jira.
     assert story_row[4] == (
-        "Given a complete website application When it is submitted "
-        "Then its applicant data is recorded once in the intake system | "
-        "Given a recorded website application When operations opens it "
-        "Then the source is identified as website"
+        "Given a complete website application, when it is submitted, "
+        "then its applicant data is recorded once in the intake system. | "
+        "Given a recorded website application, when operations opens it, "
+        "then the source is identified as website."
     )
     assert story_row[5] == "E1: Digital application intake"
 
