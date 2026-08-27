@@ -41,7 +41,9 @@ intend to use:
 
 | Variable | Value |
 |---|---|
-| `REQPILOT_PROVIDER` | `gemini`, `anthropic`, or `groq` |
+| `REQPILOT_PROVIDER` | `openrouter`, `gemini`, `anthropic`, or `groq` |
+| `OPENROUTER_API_KEY` | your key, when the provider is `openrouter` |
+| `OPENROUTER_MODEL` | optional; defaults to `google/gemini-2.5-pro` |
 | `GEMINI_API_KEY` | your key, when the provider is `gemini` |
 | `GEMINI_MODEL` | optional; defaults to `gemini-2.5-pro` |
 | `ANTHROPIC_API_KEY` | your key, when the provider is `anthropic` |
@@ -52,6 +54,26 @@ One model serves every task — the live analysis loop, process maps, questions,
 the BRD, and the backlog. `gemini-2.5-pro` is the default because four of those
 five passes are quality-sensitive; set `GEMINI_MODEL=gemini-2.5-flash` if the
 live loop feels slow or costly during a workshop.
+
+**OpenRouter** is the option to reach for when you want one key and the freedom
+to change model without changing code — `OPENROUTER_MODEL` accepts any
+`vendor/model` id the gateway serves. Two things to know when picking one:
+
+- The **live analysis loop dominates the bill.** It fires roughly every 15
+  seconds for the whole workshop, and each call resends the previous state plus
+  the briefing documents, so input tokens grow as the session runs. A one-hour
+  workshop is dozens of input-heavy calls against five one-off generation calls.
+  Optimise for input price first.
+- The model must **hold strict JSON over long structured output.** BRD and
+  backlog generation ask for up to 8192 tokens of schema-bound JSON. ReqPilot
+  repairs fences and malformed replies and retries once, but a model that
+  cannot keep the shape will burn that retry every pass. Small models also
+  invent quantitative values — see the note in `docs/CHANGELOG.md` from an
+  earlier local-model run.
+
+Check current models and prices at <https://openrouter.ai/models>; the gateway's
+catalogue changes often enough that hard-coding a recommendation here would go
+stale.
 
 `ollama` is a local-only provider: a serverless function has no Ollama to talk
 to. Without a configured key the app still starts, and the Settings panel says
@@ -126,7 +148,7 @@ See `.env.example` for the full list. The ones that matter most:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `REQPILOT_PROVIDER` | `groq` | `groq`, `anthropic`, `gemini`, `ollama`, or `mock` |
+| `REQPILOT_PROVIDER` | `groq` | `groq`, `anthropic`, `gemini`, `openrouter`, `ollama`, or `mock` |
 | `REQPILOT_DATA_DIR` | `./data` | Where sessions are stored |
 | `REQPILOT_HOST` / `REQPILOT_PORT` | `127.0.0.1` / `8765` | Bind address |
 | `KV_REST_API_URL` / `KV_REST_API_TOKEN` | unset | Use a KV store instead of files |

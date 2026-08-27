@@ -41,6 +41,10 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5")
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+# OpenRouter model ids are namespaced "vendor/model". One model serves every
+# task; change this to route the whole app at a different one.
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-pro")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 # One model serves every task. Pro is the default because four of the five
 # passes (process maps, questions, BRD, backlog) are quality-sensitive; set

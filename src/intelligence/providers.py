@@ -195,6 +195,62 @@ class AnthropicProvider(LlmProvider):
         return "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
 
 
+class OpenRouterProvider(LlmProvider):
+    """OpenRouter's OpenAI-compatible gateway — one key, any model.
+
+    Deliberately does not request JSON mode. OpenRouter fronts models from many
+    vendors and not all of them accept ``response_format``; sending it turns an
+    unsupported model into a hard 400 rather than a slightly messier reply. The
+    base class already strips fences, repairs common malformations, and retries
+    once with an explicit instruction, which costs at most one extra call and
+    works against every model on the gateway.
+    """
+
+    name = "openrouter"
+
+    def __init__(self, api_key: str | None = None, model: str | None = None,
+                 transport: httpx.BaseTransport | None = None) -> None:
+        self.model = model or config.OPENROUTER_MODEL
+        self._client = httpx.Client(
+            base_url="https://openrouter.ai/api/v1",
+            headers={
+                "Authorization": f"Bearer {api_key or config.OPENROUTER_API_KEY}",
+                # Optional attribution headers OpenRouter shows in dashboards.
+                "X-Title": "ReqPilot",
+            },
+            timeout=60.0,
+            transport=transport,
+        )
+
+    def _complete_text(self, system: str, user: str, max_tokens: int) -> str:
+        resp = self._client.post("/chat/completions", json={
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+        })
+        resp.raise_for_status()
+        payload = resp.json()
+
+        # A gateway can answer 200 while reporting a routing or upstream error.
+        error = payload.get("error")
+        if error:
+            message = error.get("message") if isinstance(error, dict) else error
+            raise ValueError(f"gateway reported an error: {message}")
+
+        choices = payload.get("choices") or []
+        if not choices:
+            raise ValueError("response contained no choices")
+        text = (choices[0].get("message") or {}).get("content") or ""
+        if not text.strip():
+            reason = choices[0].get("finish_reason", "unknown")
+            raise ValueError(f"response contained no text (finish_reason {reason})")
+        return text
+
+
 class GeminiProvider(LlmProvider):
     """Google Gemini via the generateContent REST endpoint, JSON mode.
 
@@ -284,9 +340,12 @@ def get_provider(name: str | None = None) -> LlmProvider:
         return AnthropicProvider()
     if chosen == "gemini":
         return GeminiProvider()
+    if chosen == "openrouter":
+        return OpenRouterProvider()
     if chosen == "ollama":
         return OllamaProvider()
     if chosen == "mock":
         return MockProvider([])
     raise ValueError(
-        f"unknown provider {chosen!r} (expected groq|anthropic|gemini|ollama|mock)")
+        f"unknown provider {chosen!r} "
+        "(expected groq|anthropic|gemini|openrouter|ollama|mock)")

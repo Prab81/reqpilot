@@ -9,6 +9,7 @@ from src.intelligence.providers import (
     AnthropicProvider,
     GeminiProvider,
     GroqProvider,
+    OpenRouterProvider,
     LlmProvider,
     OllamaProvider,
     ProviderError,
@@ -138,6 +139,67 @@ def test_gemini_turns_an_empty_response_into_a_useful_error(payload, expected) -
     assert "gemini" in str(error.value)
 
 
+def _openrouter(handler) -> OpenRouterProvider:
+    return OpenRouterProvider(api_key="sk-or-test", model="google/gemini-2.5-pro",
+                              transport=httpx.MockTransport(handler))
+
+
+def test_openrouter_uses_the_openai_protocol_without_network() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": '{"ok":true}'},
+                         "finish_reason": "stop"}]})
+
+    assert _openrouter(handler).complete_json("system", "user", "{}") == {"ok": True}
+
+    request = requests[0]
+    assert request.url.path == "/api/v1/chat/completions"
+    assert request.headers["Authorization"] == "Bearer sk-or-test"
+    body = json.loads(request.content)
+    assert body["model"] == "google/gemini-2.5-pro"
+    assert body["messages"][-1]["content"] == "user"
+    # JSON mode is deliberately not requested: the gateway fronts models that
+    # reject response_format outright.
+    assert "response_format" not in body
+
+
+def test_openrouter_surfaces_a_gateway_error_returned_with_status_200() -> None:
+    """A routing or upstream failure can arrive as 200 with an error body."""
+    provider = _openrouter(lambda _r: httpx.Response(200, json={
+        "error": {"message": "No endpoints found for model", "code": 404}}))
+
+    with pytest.raises(ProviderError) as error:
+        provider.complete_json("system", "user", "{}")
+
+    assert "No endpoints found" in str(error.value)
+
+
+@pytest.mark.parametrize(("payload", "expected"), [
+    ({"choices": []}, "no choices"),
+    ({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}, "no text"),
+    ({"choices": [{"finish_reason": "content_filter"}]}, "no text"),
+])
+def test_openrouter_turns_an_empty_response_into_a_useful_error(payload, expected) -> None:
+    provider = _openrouter(lambda _r: httpx.Response(200, json=payload))
+
+    with pytest.raises(ProviderError) as error:
+        provider.complete_json("system", "user", "{}")
+
+    assert expected in str(error.value)
+    assert "openrouter" in str(error.value)
+
+
+def test_openrouter_recovers_prose_wrapped_json_without_json_mode() -> None:
+    """Without response_format the model may pad its reply; extraction handles it."""
+    provider = _openrouter(lambda _r: httpx.Response(200, json={"choices": [
+        {"message": {"content": 'Sure!\n```json\n{"ok": true}\n```'}}]}))
+
+    assert provider.complete_json("system", "user", "{}") == {"ok": True}
+
+
 def test_gemini_http_failure_is_wrapped_like_the_others() -> None:
     provider = _gemini(lambda _request: httpx.Response(429, text="quota"))
 
@@ -159,6 +221,6 @@ def test_provider_factory_rejects_unknown_name() -> None:
 
 
 def test_provider_factory_builds_every_supported_provider() -> None:
-    for name in ("groq", "anthropic", "gemini", "ollama", "mock"):
+    for name in ("groq", "anthropic", "gemini", "openrouter", "ollama", "mock"):
         assert get_provider(name).name == name
 

@@ -693,6 +693,7 @@ def create_app(
             "groq": config.GROQ_API_KEY,
             "anthropic": config.ANTHROPIC_API_KEY,
             "gemini": config.GEMINI_API_KEY,
+            "openrouter": config.OPENROUTER_API_KEY,
         }
         provider_ready = (provider_name in {"ollama", "mock"}
                           or bool(provider_keys.get(provider_name)))

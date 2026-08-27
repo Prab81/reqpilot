@@ -97,8 +97,8 @@ steps, including what the hosted build cannot do, are in
 ## Windows quick start
 
 Requirements: Python 3.11 or newer. Ollama is recommended for private, local
-analysis; Gemini, Groq, and Anthropic are supported alternatives. One model
-serves every task — there is no per-task model routing to configure.
+analysis; OpenRouter, Gemini, Groq, and Anthropic are supported alternatives.
+One model serves every task — there is no per-task model routing to configure.
 
 1. Copy `.env.example` to `.env` and select a provider.
 2. Double-click `run_windows.bat`.
