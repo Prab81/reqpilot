@@ -195,6 +195,61 @@ class AnthropicProvider(LlmProvider):
         return "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
 
 
+class GeminiProvider(LlmProvider):
+    """Google Gemini via the generateContent REST endpoint, JSON mode.
+
+    One model handles every task. Gemini can return a candidate with no text —
+    a safety block, or an output-token limit hit before anything was emitted —
+    so the empty and blocked cases are turned into errors the base class can
+    retry rather than silently yielding an unparseable empty string.
+    """
+
+    name = "gemini"
+
+    def __init__(self, api_key: str | None = None, model: str | None = None,
+                 transport: httpx.BaseTransport | None = None) -> None:
+        self.model = model or config.GEMINI_MODEL
+        self._client = httpx.Client(
+            base_url="https://generativelanguage.googleapis.com",
+            # The key goes in a header, not the query string, so it stays out
+            # of request logs and proxy traces.
+            headers={"x-goog-api-key": api_key or config.GEMINI_API_KEY},
+            timeout=60.0,
+            transport=transport,
+        )
+
+    def _complete_text(self, system: str, user: str, max_tokens: int) -> str:
+        resp = self._client.post(
+            f"/v1beta/models/{self.model}:generateContent",
+            json={
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "generationConfig": {
+                    "maxOutputTokens": max_tokens,
+                    "temperature": 0.2,
+                    "responseMimeType": "application/json",
+                },
+            },
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+
+        blocked = payload.get("promptFeedback", {}).get("blockReason")
+        if blocked:
+            raise ValueError(f"prompt blocked by the provider ({blocked})")
+
+        candidates = payload.get("candidates") or []
+        if not candidates:
+            raise ValueError("response contained no candidates")
+        candidate = candidates[0]
+        parts = candidate.get("content", {}).get("parts") or []
+        text = "".join(part.get("text", "") for part in parts)
+        if not text.strip():
+            reason = candidate.get("finishReason", "unknown")
+            raise ValueError(f"response contained no text (finishReason {reason})")
+        return text
+
+
 class MockProvider(LlmProvider):
     """Replays canned dicts in order; raises ProviderError when exhausted.
 
@@ -227,8 +282,11 @@ def get_provider(name: str | None = None) -> LlmProvider:
         return GroqProvider()
     if chosen == "anthropic":
         return AnthropicProvider()
+    if chosen == "gemini":
+        return GeminiProvider()
     if chosen == "ollama":
         return OllamaProvider()
     if chosen == "mock":
         return MockProvider([])
-    raise ValueError(f"unknown provider {chosen!r} (expected groq|anthropic|ollama|mock)")
+    raise ValueError(
+        f"unknown provider {chosen!r} (expected groq|anthropic|gemini|ollama|mock)")

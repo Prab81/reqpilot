@@ -7,6 +7,7 @@ import pytest
 
 from src.intelligence.providers import (
     AnthropicProvider,
+    GeminiProvider,
     GroqProvider,
     LlmProvider,
     OllamaProvider,
@@ -80,6 +81,70 @@ def test_http_providers_use_expected_protocol_without_network(provider_kind: str
                                     else "/v1/chat/completions")
 
 
+def _gemini(handler) -> GeminiProvider:
+    return GeminiProvider(api_key="test", model="gemini-2.5-pro",
+                          transport=httpx.MockTransport(handler))
+
+
+def test_gemini_uses_the_generate_content_protocol_without_network() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"parts": [{"text": '{"ok":true}'}]},
+                            "finishReason": "STOP"}],
+        })
+
+    assert _gemini(handler).complete_json("system", "user", "{}") == {"ok": True}
+
+    request = requests[0]
+    assert request.url.path == "/v1beta/models/gemini-2.5-pro:generateContent"
+    # The key belongs in a header, never the query string.
+    assert request.headers["x-goog-api-key"] == "test"
+    assert "test" not in str(request.url)
+    body = json.loads(request.content)
+    assert body["systemInstruction"]["parts"][0]["text"].startswith("system")
+    assert body["contents"][0]["parts"][0]["text"] == "user"
+    assert body["generationConfig"]["responseMimeType"] == "application/json"
+
+
+def test_gemini_joins_a_multi_part_response() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [
+            {"text": '{"ok":'}, {"text": ' true}'},
+        ]}}]})
+
+    assert _gemini(handler).complete_json("system", "user", "{}") == {"ok": True}
+
+
+@pytest.mark.parametrize(("payload", "expected"), [
+    # A safety block on the prompt returns no candidates at all.
+    ({"promptFeedback": {"blockReason": "SAFETY"}}, "blocked"),
+    ({"candidates": []}, "no candidates"),
+    # The token limit can be hit before any text is emitted.
+    ({"candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}]},
+     "no text"),
+    ({"candidates": [{"finishReason": "SAFETY"}]}, "no text"),
+])
+def test_gemini_turns_an_empty_response_into_a_useful_error(payload, expected) -> None:
+    """An empty candidate must not reach the JSON parser as an empty string."""
+    provider = _gemini(lambda _request: httpx.Response(200, json=payload))
+
+    with pytest.raises(ProviderError) as error:
+        provider.complete_json("system", "user", "{}")
+
+    assert expected in str(error.value)
+    assert "gemini" in str(error.value)
+
+
+def test_gemini_http_failure_is_wrapped_like_the_others() -> None:
+    provider = _gemini(lambda _request: httpx.Response(429, text="quota"))
+
+    with pytest.raises(ProviderError, match="429"):
+        provider.complete_json("system", "user", "{}")
+
+
 def test_http_failure_is_retried_then_wrapped() -> None:
     transport = httpx.MockTransport(lambda _request: httpx.Response(503, text="down"))
     provider = GroqProvider(api_key="test", transport=transport)
@@ -91,4 +156,9 @@ def test_provider_factory_rejects_unknown_name() -> None:
     assert get_provider("mock").name == "mock"
     with pytest.raises(ValueError, match="unknown provider"):
         get_provider("other")
+
+
+def test_provider_factory_builds_every_supported_provider() -> None:
+    for name in ("groq", "anthropic", "gemini", "ollama", "mock"):
+        assert get_provider(name).name == name
 

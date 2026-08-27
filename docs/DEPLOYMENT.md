@@ -41,10 +41,17 @@ intend to use:
 
 | Variable | Value |
 |---|---|
-| `REQPILOT_PROVIDER` | `anthropic` or `groq` |
+| `REQPILOT_PROVIDER` | `gemini`, `anthropic`, or `groq` |
+| `GEMINI_API_KEY` | your key, when the provider is `gemini` |
+| `GEMINI_MODEL` | optional; defaults to `gemini-2.5-pro` |
 | `ANTHROPIC_API_KEY` | your key, when the provider is `anthropic` |
 | `ANTHROPIC_MODEL` | optional; defaults to `claude-sonnet-5` |
 | `GROQ_API_KEY` | your key, when the provider is `groq` |
+
+One model serves every task — the live analysis loop, process maps, questions,
+the BRD, and the backlog. `gemini-2.5-pro` is the default because four of those
+five passes are quality-sensitive; set `GEMINI_MODEL=gemini-2.5-flash` if the
+live loop feels slow or costly during a workshop.
 
 `ollama` is a local-only provider: a serverless function has no Ollama to talk
 to. Without a configured key the app still starts, and the Settings panel says
@@ -119,7 +126,7 @@ See `.env.example` for the full list. The ones that matter most:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `REQPILOT_PROVIDER` | `groq` | `groq`, `anthropic`, `ollama`, or `mock` |
+| `REQPILOT_PROVIDER` | `groq` | `groq`, `anthropic`, `gemini`, `ollama`, or `mock` |
 | `REQPILOT_DATA_DIR` | `./data` | Where sessions are stored |
 | `REQPILOT_HOST` / `REQPILOT_PORT` | `127.0.0.1` / `8765` | Bind address |
 | `KV_REST_API_URL` / `KV_REST_API_TOKEN` | unset | Use a KV store instead of files |

@@ -687,11 +687,15 @@ def create_app(
     def configuration_status() -> dict[str, Any]:
         provider_name = app.state.provider.name
         server_speech = app.state.asr_factory is not default_asr_factory or speech_available()
-        provider_ready = (
-            provider_name in {"ollama", "mock"}
-            or (provider_name == "groq" and bool(config.GROQ_API_KEY))
-            or (provider_name == "anthropic" and bool(config.ANTHROPIC_API_KEY))
-        )
+        # A provider is "ready" when it has whatever credential it needs;
+        # ollama and mock need none.
+        provider_keys = {
+            "groq": config.GROQ_API_KEY,
+            "anthropic": config.ANTHROPIC_API_KEY,
+            "gemini": config.GEMINI_API_KEY,
+        }
+        provider_ready = (provider_name in {"ollama", "mock"}
+                          or bool(provider_keys.get(provider_name)))
         if app.state.jira_client is not None:
             jira = app.state.jira_client.config.safe_dict()
         else:
