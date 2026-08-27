@@ -1,4 +1,5 @@
 import { AudioCapture, listAudioInputs, micErrorMessage } from './audio-capture.js';
+import { BrowserSpeech, UtteranceSink, browserSpeechSupported, browserSpeechUnavailableReason } from './speech.js';
 
 const EMPTY_STATE = Object.freeze({
   title: '', summary: [], requirements: [], decisions: [], open_questions: [],
@@ -9,6 +10,74 @@ const ITEM_COLLECTIONS = Object.freeze({
   requirement: 'requirements', decision: 'decisions', question: 'open_questions',
   diagram: 'diagrams', metric: 'metrics', gap: 'gaps',
 });
+
+const PHASE_LABELS = Object.freeze({
+  as_is: 'Current state', to_be: 'Future state', other: 'Process model',
+});
+
+const DEPTH_LABELS = Object.freeze({
+  high_level: 'High level', balanced: 'Balanced', detailed: 'Detailed',
+});
+
+/** Split a comma-separated tag field into the list the API stores. */
+export function parseTags(value) {
+  const seen = new Set();
+  return String(value || '').split(',')
+    .map((tag) => tag.trim().replace(/\s+/g, ' ').slice(0, 40))
+    .filter((tag) => {
+      const key = tag.toLowerCase();
+      if (!tag || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 12);
+}
+
+/** Everything the history page filters on, as one lowercase haystack. */
+export function sessionSearchText(session) {
+  const source = session && typeof session === 'object' ? session : {};
+  return [source.title, source.id, source.platform, ...(Array.isArray(source.tags) ? source.tags : [])]
+    .filter(Boolean).join(' ').toLowerCase();
+}
+
+/** Filter the history list by free text and a selected tag. */
+export function filterSessions(sessions, { query = '', tag = '' } = {}) {
+  const needle = String(query || '').trim().toLowerCase();
+  const wanted = String(tag || '').toLowerCase();
+  return (Array.isArray(sessions) ? sessions : []).filter((session) => {
+    const tags = Array.isArray(session?.tags) ? session.tags : [];
+    if (wanted && !tags.some((value) => String(value).toLowerCase() === wanted)) return false;
+    return !needle || sessionSearchText(session).includes(needle);
+  });
+}
+
+/** Every tag in use, with how many sessions carry it, most used first. */
+export function tagCounts(sessions) {
+  const counts = new Map();
+  (Array.isArray(sessions) ? sessions : []).forEach((session) => {
+    (Array.isArray(session?.tags) ? session.tags : []).forEach((tag) => {
+      const value = String(tag).trim();
+      if (value) counts.set(value, (counts.get(value) || 0) + 1);
+    });
+  });
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([tag, count]) => ({ tag, count }));
+}
+
+/** Group canvas visuals into the tabs the process pane shows. */
+export function groupVisuals(state) {
+  const source = normalizeState(state);
+  const phaseOf = (diagram) => (
+    ['as_is', 'to_be', 'other'].includes(diagram?.phase) ? diagram.phase : 'other'
+  );
+  return {
+    as_is: source.diagrams.filter((item) => phaseOf(item) === 'as_is'),
+    to_be: source.diagrams.filter((item) => phaseOf(item) === 'to_be'),
+    other: source.diagrams.filter((item) => phaseOf(item) === 'other'),
+    metric: source.metrics,
+  };
+}
 
 /** Normalize an untrusted state payload to the renderer contract. */
 export function normalizeState(value) {
@@ -87,13 +156,17 @@ export function normalizeStories(value) {
       ...story,
       id: String(story.id || story.key || `S${storyIndex + 1}`),
       title: String(story.title || story.summary || `Story ${storyIndex + 1}`),
-      text: String(story.text || story.user_story || story.description || (
+      text: String(story.narrative || story.text || story.user_story || story.description || (
         story.as_a && story.i_want && story.so_that ? `As a ${story.as_a}, I want ${story.i_want}, so that ${story.so_that}.` : ''
       )),
       acceptance_criteria: Array.isArray(story.acceptance_criteria) ? story.acceptance_criteria.map((criterion) => {
         if (typeof criterion === 'string') return criterion;
-        if (criterion && typeof criterion === 'object') return `Given ${criterion.given || ''}, when ${criterion.when || ''}, then ${criterion.then || ''}.`;
-        return '';
+        if (!criterion || typeof criterion !== 'object') return '';
+        // Named scenarios and typed test cases keep their labels, so a BDD or
+        // TDD backlog reads in its own idiom rather than as bare GWT.
+        const type = criterion.test_type ? `[${criterion.test_type}] ` : '';
+        const name = criterion.name ? `${criterion.name} — ` : '';
+        return `${type}${name}Given ${criterion.given || ''}, when ${criterion.when || ''}, then ${criterion.then || ''}.`;
       }).filter(Boolean) : [],
       evidence_utterances: Array.isArray(story.evidence_utterances) ? story.evidence_utterances : [],
     })),
@@ -145,8 +218,8 @@ if (hasDOM) {
     visualsList: $('visualsList'), visualsCount: $('visualsCount'), questionList: $('questionList'),
     questionCount: $('questionCount'), gapsList: $('gapsList'), gapsCount: $('gapsCount'),
     coveragePercent: $('coveragePercent'), coverageBar: $('coverageBar'),
-    progressTrack: document.querySelector('.progress-track'), sessionsDialog: $('sessionsDialog'),
-    sessionsList: $('sessionsList'), editDialog: $('editDialog'), editForm: $('editForm'),
+    progressTrack: document.querySelector('.progress-track'),
+    editDialog: $('editDialog'), editForm: $('editForm'),
     editText: $('editText'), toastRegion: $('toastRegion'),
     entryView: $('entryView'), sessionShell: $('sessionShell'), controlStrip: $('controlStrip'),
     importDialog: $('importDialog'), importForm: $('importForm'), importText: $('importText'),
@@ -161,6 +234,11 @@ if (hasDOM) {
     storyNavCount: $('storyNavCount'), mergeStories: $('mergeStories'), jiraReadiness: $('jiraReadiness'),
     jiraProject: $('jiraProject'), jiraScope: $('jiraScope'), jiraPreview: $('jiraPreview'),
     jiraPreviewCount: $('jiraPreviewCount'), confirmJira: $('confirmJira'), exportJira: $('exportJira'),
+    setupDialog: $('setupDialog'), setupForm: $('setupForm'), sessionBrief: $('sessionBrief'),
+    captureMode: $('captureMode'), historyView: $('historyView'), historyList: $('historyList'),
+    historyTags: $('historyTags'), historyCount: $('historyCount'), historySearch: $('historySearch'),
+    renameDialog: $('renameDialog'), renameForm: $('renameForm'),
+    storyFormat: $('storyFormat'), storyFormatHint: $('storyFormatHint'),
   };
 
   const app = {
@@ -187,11 +265,97 @@ if (hasDOM) {
     config: null,
     jiraPlan: null,
     unavailable: new Set(),
+    // Session setup, history, and capture-mode state.
+    settings: null,
+    sessionName: '',
+    contextDocuments: [],
+    pendingContext: [],
+    sessions: [],
+    historyQuery: '',
+    historyTag: '',
+    visualFilter: 'all',
+    brdVariant: 'detailed',
+    brdCache: {},
+    storyFormats: [],
+    captureMode: 'server',
+    speech: null,
+    sink: null,
+    resumeFrom: 0,
+    renaming: null,
   };
 
   if (window.mermaid) {
     window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'neutral',
       flowchart: { htmlLabels: false, curve: 'basis' }, fontFamily: 'Inter, system-ui, sans-serif' });
+  }
+
+  // -- capture mode ---------------------------------------------------------
+  //
+  // Two ways to get a transcript, chosen by what the server can actually do:
+  // its own speech models over a WebSocket, or the browser's recognizer posting
+  // finished segments over REST. Everything after the utterance is identical.
+
+  function usesBrowserSpeech() {
+    return app.captureMode === 'browser';
+  }
+
+  function captureModeLabel() {
+    if (usesBrowserSpeech()) {
+      return browserSpeechSupported() ? 'This browser' : 'Unavailable';
+    }
+    return 'Local speech engine';
+  }
+
+  function applyCaptureMode() {
+    const mode = app.config?.capture?.default === 'server' ? 'server' : 'browser';
+    app.captureMode = mode;
+    dom.captureMode.textContent = captureModeLabel();
+    dom.micDevice.closest('.mic-picker').hidden = usesBrowserSpeech();
+    const blocked = usesBrowserSpeech() && !browserSpeechSupported();
+    dom.start.disabled = blocked;
+    if (blocked) {
+      dom.captureMode.title = browserSpeechUnavailableReason();
+      setPhase('idle', 'Live capture unavailable here',
+        `${browserSpeechUnavailableReason()} You can still import a transcript.`);
+    }
+  }
+
+  async function sendUtterances(batch, { analyze = true } = {}) {
+    if (!app.sessionId || !batch.length) return null;
+    const result = await api(`/api/session/${encodeURIComponent(app.sessionId)}/utterances`, {
+      method: 'POST',
+      body: JSON.stringify({ utterances: batch, analyze }),
+    });
+    (result.utterances || []).forEach((utterance) => renderFinal({
+      ...utterance, utterance_id: utterance.id,
+    }));
+    if (result.state) {
+      app.state = normalizeState(result.state);
+      app.revision = Number(result.rev) || app.revision + 1;
+      renderState();
+    }
+    return result;
+  }
+
+  function createSpeech(startSeconds) {
+    app.sink = new UtteranceSink({
+      send: sendUtterances,
+      onError: (error) => showError(
+        `The transcript could not be saved: ${error.message}. Capture continues; it will retry.`),
+    });
+    app.speech = new BrowserSpeech({
+      startSeconds,
+      onPartial: (text) => renderPartial({ text, utterance_id: 'browser-partial' }),
+      onFinal: (segment) => app.sink.add(segment),
+      onError: (message, fatal) => {
+        showError(message);
+        if (fatal) {
+          stopTimer();
+          setPhase('error', 'Capture stopped', 'Start again, or import a transcript instead.');
+        }
+      },
+    });
+    return app.speech;
   }
 
   app.capture = new AudioCapture({
@@ -263,6 +427,7 @@ if (hasDOM) {
   function showSessionShell(mode = app.mode || 'saved') {
     app.mode = mode;
     dom.entryView.hidden = true;
+    dom.historyView.hidden = true;
     dom.sessionShell.hidden = false;
     dom.sessionShell.dataset.mode = mode;
     dom.controlStrip.hidden = mode !== 'live';
@@ -276,8 +441,9 @@ if (hasDOM) {
       return;
     }
     dom.sessionShell.hidden = true;
+    dom.historyView.hidden = true;
     dom.entryView.hidden = false;
-    dom.sessionTitle.textContent = app.sessionId ? (app.state.title || 'Untitled discovery') : 'No session open';
+    dom.sessionTitle.textContent = app.sessionId ? sessionDisplayTitle() : 'No session open';
   }
 
   function switchView(name) {
@@ -303,7 +469,169 @@ if (hasDOM) {
     const created = await api('/api/session', { method: 'POST' });
     app.sessionId = created.id || created.session_id;
     if (!app.sessionId) throw new Error('The server did not return a session id.');
+    app.settings = created.settings || null;
     return app.sessionId;
+  }
+
+  // -- session setup ---------------------------------------------------------
+
+  function setupSettings() {
+    return {
+      analysis_depth: $('setupDepth').value,
+      analysis_focus: $('setupFocus').value,
+      platform: $('setupPlatform').value.trim(),
+      platform_notes: $('setupPlatformNotes').value.trim(),
+      story_format: $('setupStoryFormat').value,
+      tags: parseTags($('setupTags').value),
+    };
+  }
+
+  function openSetup() {
+    app.pendingContext = [];
+    renderPendingContext();
+    $('setupStatus').textContent =
+      'A baseline is generated from the documents when you add any.';
+    renderStoryFormatOptions($('setupStoryFormat'));
+    dom.setupDialog.showModal();
+    $('setupTitle').focus();
+  }
+
+  function renderPendingContext() {
+    const list = $('setupContextList');
+    clear(list);
+    $('setupContextCount').textContent = String(app.pendingContext.length);
+    if (!app.pendingContext.length) {
+      list.append(element('p', 'section-empty', 'No briefing documents added.'));
+      return;
+    }
+    app.pendingContext.forEach((document_, index) => {
+      const row = element('div', 'context-row');
+      const copy = element('div');
+      copy.append(element('strong', '', document_.name),
+        element('small', '', document_.file
+          ? `${Math.max(1, Math.round(document_.file.size / 1024))} KB`
+          : `${document_.text.length} characters`));
+      const remove = element('button', 'icon-button', '×');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `Remove ${document_.name}`);
+      remove.addEventListener('click', () => {
+        app.pendingContext.splice(index, 1);
+        renderPendingContext();
+      });
+      row.append(copy, remove);
+      list.append(row);
+    });
+  }
+
+  function addPendingFiles(files) {
+    [...files].forEach((file) => {
+      app.pendingContext.push({ name: file.name, file });
+    });
+    renderPendingContext();
+  }
+
+  async function submitSetup(event) {
+    event.preventDefault();
+    hideError();
+    const submit = $('setupSubmit');
+    submit.disabled = true;
+    const status = $('setupStatus');
+    try {
+      status.textContent = 'Creating the session…';
+      const created = await api('/api/session', {
+        method: 'POST',
+        body: JSON.stringify({ title: $('setupTitle').value.trim(), settings: setupSettings() }),
+      });
+      app.sessionId = created.id;
+      app.settings = created.settings;
+      app.sessionName = $('setupTitle').value.trim();
+      app.state = { ...EMPTY_STATE };
+      app.revision = 0;
+      app.brdCache = {};
+      app.brd = '';
+      app.epics = [];
+      resetTranscript('Nothing has been captured yet. Start listening when the room is ready.');
+
+      for (const [index, document_] of app.pendingContext.entries()) {
+        status.textContent = `Uploading briefing document ${index + 1} of ${app.pendingContext.length}…`;
+        await uploadContext(document_);
+      }
+      if (app.pendingContext.length) {
+        status.textContent = 'Building the baseline from your documents…';
+        try {
+          const baseline = await api(
+            `/api/session/${encodeURIComponent(app.sessionId)}/baseline`, { method: 'POST' });
+          app.state = normalizeState(baseline.state);
+          app.revision = Number(baseline.rev) || 0;
+          toast('Baseline canvas ready');
+        } catch (error) {
+          // A failed baseline is a worse canvas, not a lost session.
+          showError(`The baseline could not be generated: ${error.message}. The session is open and ready to record.`);
+        }
+      }
+      await loadContext();
+      renderState();
+      renderBrd();
+      renderStories();
+      dom.setupDialog.close();
+      showSessionShell('live');
+      setPhase('idle', 'Ready to listen',
+        app.pendingContext.length
+          ? 'The baseline is on the canvas. Start listening when the room begins.'
+          : 'Start listening when the room begins.');
+    } catch (error) {
+      showError(`The session could not be set up: ${error.message}`);
+      status.textContent = 'Something went wrong. Adjust the details and try again.';
+    } finally {
+      submit.disabled = false;
+    }
+  }
+
+  async function uploadContext(document_) {
+    const form = new FormData();
+    if (document_.file) {
+      form.append('file', document_.file);
+      form.append('filename', document_.name);
+    } else {
+      form.append('text', document_.text);
+      form.append('filename', document_.name);
+    }
+    return api(`/api/session/${encodeURIComponent(app.sessionId)}/context`,
+      { method: 'POST', body: form });
+  }
+
+  async function loadContext() {
+    if (!app.sessionId) return;
+    try {
+      const result = await api(`/api/session/${encodeURIComponent(app.sessionId)}/context`);
+      app.contextDocuments = result.documents || [];
+    } catch {
+      app.contextDocuments = [];
+    }
+    renderSessionBrief();
+  }
+
+  /** The strip above the canvas: what this session was configured to do. */
+  function renderSessionBrief() {
+    const settings = app.settings;
+    clear(dom.sessionBrief);
+    if (!settings) {
+      dom.sessionBrief.hidden = true;
+      return;
+    }
+    const chips = [];
+    chips.push(['Depth', DEPTH_LABELS[settings.analysis_depth] || settings.analysis_depth]);
+    if (settings.platform) chips.push(['Platform', settings.platform]);
+    if (app.contextDocuments.length) {
+      chips.push(['Briefing', `${app.contextDocuments.length} document${app.contextDocuments.length === 1 ? '' : 's'}`]);
+    }
+    (settings.tags || []).forEach((tag) => chips.push(['Tag', tag]));
+    chips.forEach(([label, value]) => {
+      const chip = element('span', 'brief-chip');
+      chip.append(element('small', '', label), document.createTextNode(value));
+      dom.sessionBrief.append(chip);
+    });
+    dom.sessionBrief.hidden = chips.length === 0;
   }
 
   async function importTranscript(event) {
@@ -336,6 +664,7 @@ if (hasDOM) {
       bar.style.width = '82%'; meter.setAttribute('aria-valuenow', '82');
       app.sessionId = result.id || result.session_id || result.session?.id;
       if (!app.sessionId) throw new Error('The import completed without a session id.');
+      app.sessionName = result.session?.title || dom.importTitle.value.trim();
       app.state = normalizeState(result.state || result.session?.state);
       app.revision = Number(result.rev || result.session?.rev) || 0;
       app.brd = String(result.markdown || result.brd?.markdown || '');
@@ -379,27 +708,172 @@ if (hasDOM) {
     }
   }
 
+  /** Inline emphasis for one line of BRD prose, as text nodes and elements. */
+  function inlineMarkdown(text) {
+    const fragment = document.createDocumentFragment();
+    // **bold**, _italic_, and `code`, in one pass so nested markers stay literal.
+    const pattern = /\*\*([^*]+)\*\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|`([^`]+)`/g;
+    let cursor = 0;
+    let match = pattern.exec(text);
+    while (match) {
+      if (match.index > cursor) {
+        fragment.append(document.createTextNode(text.slice(cursor, match.index)));
+      }
+      if (match[1] !== undefined) fragment.append(element('strong', '', match[1]));
+      else if (match[2] !== undefined) fragment.append(element('em', '', match[2]));
+      else fragment.append(element('code', '', match[3]));
+      cursor = match.index + match[0].length;
+      match = pattern.exec(text);
+    }
+    if (cursor < text.length) fragment.append(document.createTextNode(text.slice(cursor)));
+    return fragment;
+  }
+
+  function isTableDivider(line) {
+    return /^\|?[\s:-]*-[\s|:-]*\|?$/.test(line) && line.includes('-');
+  }
+
+  function tableCells(line) {
+    return line.replace(/^\||\|$/g, '').split(/(?<!\\)\|/)
+      .map((cell) => cell.replace(/\\\|/g, '|').trim());
+  }
+
+  /**
+   * Render BRD markdown for the preview pane.
+   *
+   * The BABOK document is mostly tables — requirements, traceability, risks —
+   * so a preview that shows raw pipes would be unreadable. Everything is built
+   * from DOM nodes rather than innerHTML, so provider text can never inject
+   * markup here.
+   */
   function markdownToFragment(markdown) {
     const fragment = document.createDocumentFragment();
+    const lines = String(markdown || '').split(/\r?\n/);
     let list = null;
-    String(markdown || '').split(/\r?\n/).forEach((raw) => {
-      const line = raw.trimEnd();
+
+    const closeList = () => { list = null; };
+    const openList = (tag) => {
+      if (!list || list.tagName.toLowerCase() !== tag) {
+        list = element(tag);
+        fragment.append(list);
+      }
+      return list;
+    };
+
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index].trimEnd();
       const heading = /^(#{1,4})\s+(.+)$/.exec(line);
       const bullet = /^[-*]\s+(.+)$/.exec(line);
+      const numbered = /^\d+\.\s+(.+)$/.exec(line);
+      const quote = /^>\s?(.*)$/.exec(line);
+
+      if (/^```/.test(line)) {
+        // Diagram sources belong on the canvas, not in the document preview.
+        closeList();
+        const fence = line.slice(3).trim();
+        const body = [];
+        index += 1;
+        while (index < lines.length && !/^```/.test(lines[index])) {
+          body.push(lines[index]);
+          index += 1;
+        }
+        if (fence !== 'mermaid') {
+          fragment.append(element('pre', '', body.join('\n')));
+        }
+        continue;
+      }
+
       if (heading) {
-        list = null;
-        fragment.append(element(`h${Math.min(4, heading[1].length + 1)}`, '', heading[2]));
-      } else if (bullet) {
-        if (!list) { list = element('ul'); fragment.append(list); }
-        list.append(element('li', '', bullet[1]));
-      } else if (/^```/.test(line)) {
-        list = null;
-      } else if (line.trim()) {
-        list = null;
-        fragment.append(element('p', '', line.replace(/\*\*/g, '')));
-      } else list = null;
-    });
+        closeList();
+        const node = element(`h${Math.min(4, heading[1].length + 1)}`);
+        node.append(inlineMarkdown(heading[2]));
+        fragment.append(node);
+        continue;
+      }
+
+      if (line.startsWith('|') && isTableDivider(lines[index + 1] || '')) {
+        closeList();
+        fragment.append(markdownTable(lines, index, (advanced) => { index = advanced; }));
+        continue;
+      }
+
+      if (quote) {
+        closeList();
+        const node = element('blockquote');
+        node.append(inlineMarkdown(quote[1]));
+        fragment.append(node);
+        continue;
+      }
+
+      if (bullet) {
+        const item = element('li');
+        item.append(inlineMarkdown(bullet[1]));
+        openList('ul').append(item);
+        continue;
+      }
+
+      if (numbered) {
+        const item = element('li');
+        item.append(inlineMarkdown(numbered[1]));
+        openList('ol').append(item);
+        continue;
+      }
+
+      closeList();
+      if (line.trim()) {
+        const node = element('p');
+        node.append(inlineMarkdown(line));
+        fragment.append(node);
+      }
+    }
     return fragment;
+  }
+
+  function markdownTable(lines, start, setIndex) {
+    const wrapper = element('div', 'table-scroll');
+    const table = element('table', 'markdown-table');
+    const head = element('thead');
+    const headRow = element('tr');
+    tableCells(lines[start]).forEach((cell) => {
+      const th = element('th');
+      th.append(inlineMarkdown(cell));
+      headRow.append(th);
+    });
+    head.append(headRow);
+    const body = element('tbody');
+    let cursor = start + 2;  // skip the header and its divider
+    while (cursor < lines.length && lines[cursor].trim().startsWith('|')) {
+      const row = element('tr');
+      tableCells(lines[cursor].trimEnd()).forEach((cell) => {
+        const td = element('td');
+        td.append(inlineMarkdown(cell));
+        row.append(td);
+      });
+      body.append(row);
+      cursor += 1;
+    }
+    setIndex(cursor - 1);
+    table.append(head, body);
+    wrapper.append(table);
+    return wrapper;
+  }
+
+  function selectBrdVariant(variant) {
+    app.brdVariant = variant;
+    document.querySelectorAll('[data-brd-variant]').forEach((button) => {
+      const active = button.dataset.brdVariant === variant;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+    const cached = app.brdCache[variant];
+    if (cached) {
+      app.brd = cached;
+      renderBrd();
+      dom.exportBrdDocx.href =
+        `/api/session/${encodeURIComponent(app.sessionId)}/brd.docx?variant=${variant}`;
+    } else if (app.sessionId) {
+      loadBrd(false);
+    }
   }
 
   function renderBrd() {
@@ -413,7 +887,8 @@ if (hasDOM) {
       return;
     }
     dom.brdPreview.append(markdownToFragment(app.brd));
-    dom.brdStatus.textContent = 'Ready to review';
+    dom.brdStatus.textContent = app.brdVariant === 'summary'
+      ? 'Executive summary ready' : 'Detailed BRD ready';
     dom.brdMeta.textContent = `${app.brd.split(/\r?\n/).filter(Boolean).length} document lines · analysis rev ${app.revision}`;
     $('brdNavState').textContent = 'Ready';
   }
@@ -423,10 +898,18 @@ if (hasDOM) {
     $('refreshBrd').disabled = true;
     dom.brdStatus.textContent = regenerate ? 'Regenerating…' : 'Loading…';
     try {
-      const result = await api(`/api/session/${encodeURIComponent(app.sessionId)}/brd`, { method: 'POST' });
+      const result = await api(`/api/session/${encodeURIComponent(app.sessionId)}/brd`, {
+        method: 'POST',
+        body: JSON.stringify({ variant: app.brdVariant, regenerate }),
+      });
       app.brd = String(result.markdown || result.brd || '');
+      // Regenerating rewrites the shared narrative, so the other variant's
+      // cached text is stale and must not be shown again.
+      if (regenerate) app.brdCache = {};
+      app.brdCache[app.brdVariant] = app.brd;
       renderBrd();
-      dom.exportBrdDocx.href = `/api/session/${encodeURIComponent(app.sessionId)}/brd.docx`;
+      dom.exportBrdDocx.href =
+        `/api/session/${encodeURIComponent(app.sessionId)}/brd.docx?variant=${app.brdVariant}`;
     } catch (error) {
       if (unavailable(error)) {
         app.unavailable.add('brd');
@@ -445,6 +928,9 @@ if (hasDOM) {
     if (!app.sessionId || app.unavailable.has('stories')) return;
     try {
       const result = await api(`/api/session/${encodeURIComponent(app.sessionId)}/stories`);
+      if (Array.isArray(result.formats)) app.storyFormats = result.formats;
+      renderStoryFormatOptions(dom.storyFormat, result.format);
+      renderStoryFormatHint();
       app.epics = normalizeStories(result);
       renderStories();
     } catch (error) {
@@ -456,12 +942,38 @@ if (hasDOM) {
     }
   }
 
+  function renderStoryFormatOptions(select, selected) {
+    if (!select) return;
+    clear(select);
+    const formats = app.storyFormats.length ? app.storyFormats
+      : [{ key: 'user_story', label: 'User story', description: '' }];
+    formats.forEach((format) => {
+      const option = element('option', '', format.label);
+      option.value = format.key;
+      option.title = format.description || '';
+      select.append(option);
+    });
+    const wanted = selected || app.settings?.story_format || 'user_story';
+    if ([...select.options].some((option) => option.value === wanted)) select.value = wanted;
+  }
+
+  function renderStoryFormatHint() {
+    const chosen = app.storyFormats.find((format) => format.key === dom.storyFormat.value);
+    dom.storyFormatHint.textContent = chosen
+      ? `${chosen.description} Regenerating in another format keeps every requirement and evidence link.`
+      : '';
+  }
+
   async function generateStories() {
     if (!app.sessionId) return;
     const buttons = document.querySelectorAll('#generateStories, [data-generate-stories]');
     buttons.forEach((button) => { button.disabled = true; });
     try {
-      const result = await api(`/api/session/${encodeURIComponent(app.sessionId)}/stories/generate`, { method: 'POST' });
+      const result = await api(`/api/session/${encodeURIComponent(app.sessionId)}/stories/generate`, {
+        method: 'POST',
+        body: JSON.stringify({ format: dom.storyFormat.value || undefined }),
+      });
+      if (Array.isArray(result.formats)) app.storyFormats = result.formats;
       app.epics = normalizeStories(result);
       renderStories(); toast('Backlog generated');
     } catch (error) {
@@ -509,7 +1021,9 @@ if (hasDOM) {
     actions.append(edit, remove); head.append(actions); body.append(head);
     body.append(element('p', 'story-text', story.text));
     if (story.acceptance_criteria.length) {
-      const block = element('div', 'acceptance-block'); block.append(element('strong', '', 'Acceptance criteria'));
+      const spec = app.storyFormats.find((format) => format.key === dom.storyFormat.value);
+      const block = element('div', 'acceptance-block');
+      block.append(element('strong', '', spec?.criteria_label || 'Acceptance criteria'));
       const list = element('ul'); story.acceptance_criteria.forEach((criterion) => list.append(element('li', '', criterion))); block.append(list); body.append(block);
     }
     const refs = evidence(story); if (refs) body.append(refs);
@@ -585,10 +1099,11 @@ if (hasDOM) {
       const response = await fetch(`/api/session/${encodeURIComponent(app.sessionId)}/brd.docx`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ diagrams }),
+        body: JSON.stringify({ diagrams, variant: app.brdVariant }),
       });
       if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-      downloadBlob(await response.blob(), `${safeFilename(app.state.title)}-BRD.docx`);
+      const label = app.brdVariant === 'summary' ? 'Summary' : 'BRD';
+      downloadBlob(await response.blob(), `${safeFilename(app.state.title)}-${label}.docx`);
       toast(diagrams.length ? 'BRD downloaded with rendered diagrams' : 'BRD downloaded');
     } catch (error) { showError(`Could not download the BRD document: ${error.message}`); }
     finally { dom.exportBrdDocx.removeAttribute('aria-disabled'); }
@@ -603,6 +1118,10 @@ if (hasDOM) {
   async function loadConfig() {
     try {
       app.config = await api('/api/config/status');
+      if (Array.isArray(app.config.story_formats)) app.storyFormats = app.config.story_formats;
+      renderStoryFormatOptions(dom.storyFormat);
+      renderStoryFormatHint();
+      applyCaptureMode();
       renderConfig(); renderJiraReadiness();
       const provider = app.config.provider?.name || app.config.provider || 'Configured provider';
       const local = statusValue(app.config.local_only ?? app.config.local ?? app.config.offline);
@@ -613,6 +1132,7 @@ if (hasDOM) {
     } catch (error) {
       app.unavailable.add('config');
       dom.providerBadge.textContent = 'Status unavailable';
+      applyCaptureMode();
       renderConfig();
     }
   }
@@ -624,6 +1144,10 @@ if (hasDOM) {
       ['Local-only mode', statusValue(config?.local_only ?? config?.local ?? config?.offline) ? 'Enabled' : 'Not enabled', true],
       ['Speech engine', String(config?.asr?.status || config?.asr || config?.speech || 'Not reported'), statusValue(config?.asr?.ready ?? config?.asr_ready ?? config?.asr)],
       ['Jira connection', statusValue(config?.jira?.configured ?? config?.jira_configured) ? 'Configured' : 'Not configured', statusValue(config?.jira?.configured ?? config?.jira_configured)],
+      ['Session storage', String(config?.storage?.detail || 'Not reported'),
+        config?.storage?.durable !== false],
+      ['Capture', config?.capture?.default === 'server'
+        ? 'Local speech engine' : 'Browser speech recognition', true],
     ];
   }
 
@@ -757,53 +1281,126 @@ if (hasDOM) {
 
   async function startSession() {
     hideError();
-    setPhase('connecting', 'Preparing your session', 'Connecting securely to the local engine…');
+    setPhase('connecting', 'Preparing your session', 'Getting the capture path ready…');
     try {
       const sessionId = await ensureSession();
-      const socket = await openSocket(sessionId);
-      await app.capture.start(dom.micDevice.value || undefined);
-      socket.send(JSON.stringify({ type: 'start' }));
-      await refreshDevices();
-      startTimer(true);
-      setPhase('recording', 'Listening', 'Live audio is being transcribed locally.');
-      toast('Microphone connected');
+      if (usesBrowserSpeech()) await startBrowserCapture();
+      else await startServerCapture(sessionId);
+      startTimer(app.resumeFrom === 0, app.resumeFrom);
+      setPhase('recording', app.resumeFrom ? 'Listening — session resumed' : 'Listening',
+        usesBrowserSpeech()
+          ? 'Your browser is transcribing; finished sentences are saved as evidence.'
+          : 'Live audio is being transcribed locally.');
+      toast(app.resumeFrom ? 'Recording resumed' : 'Recording started');
     } catch (error) {
-      await app.capture.stop();
-      if (app.socket?.readyState === WebSocket.OPEN) app.socket.close(1000, 'capture failed');
+      await stopCapture();
       const message = error?.name ? micErrorMessage(error) : error.message;
       showError(message);
       setPhase('idle', 'Ready to try again', 'You can still reopen and review saved sessions.');
     }
   }
 
+  async function startServerCapture(sessionId) {
+    const socket = await openSocket(sessionId);
+    await app.capture.start(dom.micDevice.value || undefined);
+    socket.send(JSON.stringify({ type: 'start' }));
+    await refreshDevices();
+  }
+
+  async function startBrowserCapture() {
+    // The session clock continues where the saved transcript ended, so a
+    // workshop resumed on another day keeps one coherent set of timestamps.
+    const detail = await api(`/api/session/${encodeURIComponent(app.sessionId)}`);
+    app.resumeFrom = Number(detail.duration) || 0;
+    createSpeech(app.resumeFrom).start();
+    await api(`/api/session/${encodeURIComponent(app.sessionId)}/status`, {
+      method: 'POST', body: JSON.stringify({ status: 'recording' }),
+    });
+  }
+
+  async function stopCapture() {
+    await app.capture.stop();
+    app.speech?.stop();
+    if (app.socket?.readyState === WebSocket.OPEN) app.socket.close(1000, 'capture stopped');
+  }
+
   async function togglePause() {
     if (app.phase === 'recording') {
-      await app.capture.pause();
+      if (usesBrowserSpeech()) {
+        app.speech?.pause();
+        await app.sink?.flush({ analyze: false });
+        await setSessionStatus('paused');
+      } else {
+        await app.capture.pause();
+        sendControl('pause');
+      }
       app.elapsedBeforePause += Date.now() - app.startedAt;
       stopTimer(false);
-      setPhase('paused', 'Paused', 'No microphone audio is being sent.');
+      setPhase('paused', 'Paused', 'Nothing is being captured. Resume when the room restarts.');
     } else if (app.phase === 'paused') {
-      await app.capture.resume();
+      if (usesBrowserSpeech()) {
+        app.speech?.resume();
+        await setSessionStatus('recording');
+      } else {
+        await app.capture.resume();
+        sendControl('resume');
+      }
       startTimer(false);
       setPhase('recording', 'Listening', 'Capture resumed in the same session.');
     }
   }
 
+  function sendControl(type) {
+    if (app.socket?.readyState === WebSocket.OPEN) {
+      app.socket.send(JSON.stringify({ type }));
+    }
+  }
+
+  async function setSessionStatus(status) {
+    if (!app.sessionId) return;
+    try {
+      await api(`/api/session/${encodeURIComponent(app.sessionId)}/status`, {
+        method: 'POST', body: JSON.stringify({ status }),
+      });
+    } catch { /* status is a convenience for the history page, not the session */ }
+  }
+
   async function stopSession() {
     dom.stop.disabled = true;
     try {
-      if (app.socket?.readyState === WebSocket.OPEN) app.socket.send(JSON.stringify({ type: 'stop' }));
-      await app.capture.stop();
+      if (usesBrowserSpeech()) {
+        app.speech?.stop();
+        // Everything captured must reach the server before the final analysis.
+        await app.sink?.flush({ analyze: false });
+        await setSessionStatus('stopped');
+        setPhase('complete', 'Analyzing the session', 'Building the final canvas…');
+        await analyzeNow();
+      } else {
+        sendControl('stop');
+        await app.capture.stop();
+      }
       stopTimer();
-      setPhase('complete', 'Session complete', 'Final analysis is running; your BRD is ready to export.');
-      toast('Session saved locally');
+      setPhase('complete', 'Session complete',
+        'The canvas is final. Generate the BRD and backlog when you are ready.');
+      toast('Session saved');
+    } catch (error) {
+      showError(`The session stopped but the final analysis failed: ${error.message}`);
     } finally {
       dom.stop.disabled = false;
     }
   }
 
-  function startTimer(reset) {
-    if (reset) app.elapsedBeforePause = 0;
+  async function analyzeNow() {
+    if (!app.sessionId) return;
+    const result = await api(`/api/session/${encodeURIComponent(app.sessionId)}/analyze`,
+      { method: 'POST' });
+    app.state = normalizeState(result.state);
+    app.revision = Number(result.rev) || app.revision + 1;
+    renderState();
+  }
+
+  function startTimer(reset, resumeSeconds = 0) {
+    if (reset) app.elapsedBeforePause = resumeSeconds * 1000;
     app.startedAt = Date.now();
     window.clearInterval(app.timerHandle);
     const update = () => {
@@ -911,10 +1508,15 @@ if (hasDOM) {
     return actions;
   }
 
+  /** The analysis title once there is one, else the name the analyst chose. */
+  function sessionDisplayTitle() {
+    return app.state.title || app.sessionName || 'Untitled discovery';
+  }
+
   function renderState() {
     const state = app.state;
     const token = ++app.renderToken;
-    dom.sessionTitle.textContent = state.title || 'Untitled discovery';
+    dom.sessionTitle.textContent = sessionDisplayTitle();
     dom.stateRevision.textContent = `Analysis rev ${app.revision}`;
 
     clear(dom.summaryList);
@@ -936,14 +1538,7 @@ if (hasDOM) {
     emptyIf(dom.decisionsList, state.decisions.length, 'Confirmed choices will be separated from assumptions.');
     dom.decisionsCount.textContent = String(state.decisions.length);
 
-    clear(dom.visualsList);
-    const visuals = [...state.diagrams.map((item) => ['diagram', item]), ...state.metrics.map((item) => ['metric', item])];
-    visuals.forEach(([kind, item], index) => {
-      const card = renderVisual(kind, item, token, index);
-      dom.visualsList.append(card);
-    });
-    emptyIf(dom.visualsList, visuals.length, 'Flows and metrics are generated when the discussion supports them.');
-    dom.visualsCount.textContent = String(visuals.length);
+    renderVisuals(token);
 
     renderQuestions();
     clear(dom.gapsList);
@@ -978,11 +1573,58 @@ if (hasDOM) {
     return card;
   }
 
+  /** The process pane: as-is and to-be maps in separate, labelled groups. */
+  function renderVisuals(token) {
+    clear(dom.visualsList);
+    const grouped = groupVisuals(app.state);
+    const total = grouped.as_is.length + grouped.to_be.length
+      + grouped.other.length + grouped.metric.length;
+    dom.visualsCount.textContent = String(total);
+
+    const groups = [
+      ['as_is', 'Current state (as-is)', grouped.as_is, 'diagram'],
+      ['to_be', 'Future state (to-be)', grouped.to_be, 'diagram'],
+      ['other', 'Other process models', grouped.other, 'diagram'],
+      ['metric', 'Quantitative findings', grouped.metric, 'metric'],
+    ];
+    let index = 0;
+    let shown = 0;
+    groups.forEach(([key, label, items, kind]) => {
+      const wanted = app.visualFilter === 'all'
+        || app.visualFilter === key
+        || (app.visualFilter === 'as_is' && key === 'other' && !grouped.as_is.length);
+      if (!wanted || !items.length) return;
+      shown += items.length;
+      dom.visualsList.append(element('h3', 'visual-group-heading', label));
+      const grid = element('div', 'visual-group');
+      items.forEach((item) => {
+        grid.append(renderVisual(kind, item, token, index));
+        index += 1;
+      });
+      dom.visualsList.append(grid);
+    });
+    if (!shown) {
+      dom.visualsList.append(element('p', 'section-empty', total
+        ? 'Nothing captured in this view yet.'
+        : 'Process maps and metrics are generated when the discussion supports them.'));
+    }
+  }
+
   function renderVisual(kind, item, token, index) {
-    const card = element('article', 'visual-card');
+    const card = element('article', `visual-card is-${kind}`);
     const header = element('header', 'visual-head');
     const heading = element('h3', '', item.title || (kind === 'diagram' ? 'Process flow' : 'Metric'));
-    header.append(heading, itemActions(kind, item));
+    const copy = element('div');
+    copy.append(heading);
+    if (kind === 'diagram') {
+      const meta = element('div', 'visual-meta');
+      meta.append(element('span', 'phase-pill', PHASE_LABELS[item.phase] || PHASE_LABELS.other));
+      if (Array.isArray(item.lanes) && item.lanes.length) {
+        meta.append(element('span', 'lane-note', `Lanes: ${item.lanes.join(', ')}`));
+      }
+      copy.append(meta);
+    }
+    header.append(copy, itemActions(kind, item));
     const stage = element('div', `visual-stage ${kind}-stage`);
     card.append(header, stage);
     const refs = evidence(item); if (refs) card.append(refs);
@@ -1168,48 +1810,217 @@ if (hasDOM) {
       if (!markdown) throw new Error('No BRD content is available yet.');
       const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
       const url = URL.createObjectURL(blob); const link = document.createElement('a');
-      link.href = url; link.download = `${safeFilename(app.state.title)}-BRD.md`; link.click();
+      const label = app.brdVariant === 'summary' ? 'Summary' : 'BRD';
+      link.href = url; link.download = `${safeFilename(app.state.title)}-${label}.md`; link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000); toast('BRD downloaded');
     } catch (error) { showError(`Could not generate the BRD: ${error.message}`); }
     finally { dom.exportBrd.disabled = false; }
   }
 
-  async function showSessions() {
-    dom.sessionsDialog.showModal();
-    clear(dom.sessionsList); dom.sessionsList.append(element('p', 'section-empty', 'Loading saved sessions…'));
+  // -- history ---------------------------------------------------------------
+
+  function showHistory() {
+    if (app.phase === 'recording' || app.phase === 'paused') {
+      showError('Pause or stop the live session before opening the history.');
+      return;
+    }
+    dom.entryView.hidden = true;
+    dom.sessionShell.hidden = true;
+    dom.historyView.hidden = false;
+    loadSessions();
+  }
+
+  function hideHistory() {
+    dom.historyView.hidden = true;
+  }
+
+  async function loadSessions() {
+    clear(dom.historyList);
+    dom.historyList.append(element('p', 'section-empty', 'Loading saved sessions…'));
     try {
       const result = await api('/api/sessions');
-      const sessions = Array.isArray(result) ? result : (result.sessions || []);
-      clear(dom.sessionsList);
-      sessions.forEach((session) => {
-        const button = element('button', 'session-row'); button.type = 'button';
-        const copy = element('span'); copy.append(element('strong', '', session.title || 'Untitled discovery'),
-          element('small', '', [session.started || session.updated_at || session.created_at,
-            session.utterance_count !== undefined ? `${session.utterance_count} utterances` : ''].filter(Boolean).join(' · ') || session.id));
-        button.append(copy, element('span', 'session-arrow', '→'));
-        button.addEventListener('click', () => reopenSession(session.id || session.session_id));
-        dom.sessionsList.append(button);
-      });
-      emptyIf(dom.sessionsList, sessions.length, 'No saved sessions yet.');
+      app.sessions = Array.isArray(result) ? result : (result.sessions || []);
+      renderHistory();
     } catch (error) {
-      clear(dom.sessionsList); dom.sessionsList.append(element('p', 'section-empty', `Could not load sessions: ${error.message}`));
+      clear(dom.historyList);
+      dom.historyList.append(element('p', 'section-empty',
+        `Could not load sessions: ${error.message}`));
     }
   }
 
-  async function reopenSession(sessionId) {
-    if (!sessionId) return;
-    await app.capture.stop();
-    if (app.socket?.readyState <= WebSocket.OPEN) app.socket.close(1000, 'reopen');
-    stopTimer(); resetTranscript();
+  function renderHistory() {
+    const visible = filterSessions(app.sessions,
+      { query: app.historyQuery, tag: app.historyTag });
+    dom.historyCount.textContent =
+      `${visible.length} session${visible.length === 1 ? '' : 's'}`;
+
+    clear(dom.historyTags);
+    tagCounts(app.sessions).forEach(({ tag, count }) => {
+      const button = element('button', `tag-chip${app.historyTag === tag ? ' active' : ''}`);
+      button.type = 'button';
+      button.setAttribute('aria-pressed', String(app.historyTag === tag));
+      button.append(document.createTextNode(tag), element('small', '', String(count)));
+      button.addEventListener('click', () => {
+        app.historyTag = app.historyTag === tag ? '' : tag;
+        renderHistory();
+      });
+      dom.historyTags.append(button);
+    });
+
+    clear(dom.historyList);
+    if (!visible.length) {
+      dom.historyList.append(element('p', 'section-empty', app.sessions.length
+        ? 'No session matches that search.'
+        : 'No saved sessions yet. Set one up to get started.'));
+      return;
+    }
+    visible.forEach((session) => dom.historyList.append(renderHistoryRow(session)));
+  }
+
+  function renderHistoryRow(session) {
+    const card = element('article', 'history-card');
+    const open = element('button', 'history-open');
+    open.type = 'button';
+    const heading = element('div', 'history-heading');
+    heading.append(element('h2', '', session.title || 'Untitled discovery'));
+    if (session.status && session.status !== 'new') {
+      heading.append(element('span', `status-pill status-${session.status}`, session.status));
+    }
+    open.append(heading);
+
+    const facts = element('p', 'history-facts', [
+      formatDate(session.started),
+      `${formatTime(session.duration || 0)} captured`,
+      `${session.requirement_count || 0} requirements`,
+      session.open_question_count ? `${session.open_question_count} open questions` : '',
+      session.platform ? `Platform: ${session.platform}` : '',
+      session.has_context ? 'Briefing documents attached' : '',
+    ].filter(Boolean).join(' · '));
+    open.append(facts);
+
+    if ((session.tags || []).length) {
+      const tags = element('div', 'history-tags');
+      session.tags.forEach((tag) => tags.append(element('span', 'tag-chip static', tag)));
+      open.append(tags);
+    }
+    open.addEventListener('click', () => reopenSession(session.id));
+
+    const actions = element('div', 'history-actions');
+    const resume = element('button', 'button button-secondary', 'Resume');
+    resume.type = 'button';
+    resume.title = 'Reopen and continue recording in the same transcript';
+    resume.addEventListener('click', () => reopenSession(session.id, { resume: true }));
+    const rename = element('button', 'button button-quiet', 'Rename');
+    rename.type = 'button';
+    rename.addEventListener('click', () => openRename(session));
+    const remove = element('button', 'button button-quiet danger', 'Delete');
+    remove.type = 'button';
+    remove.addEventListener('click', () => deleteSession(session));
+    actions.append(resume, rename, remove);
+
+    card.append(open, actions);
+    return card;
+  }
+
+  function formatDate(value) {
+    if (!value) return 'Date not recorded';
+    const date = new Date(value);
+    return Number.isNaN(date.valueOf()) ? String(value) : date.toLocaleString();
+  }
+
+  function openRename(session) {
+    app.renaming = session;
+    $('renameTitle').value = session.title || '';
+    $('renameTags').value = (session.tags || []).join(', ');
+    dom.renameDialog.showModal();
+    $('renameTitle').focus();
+  }
+
+  async function saveRename(event) {
+    if (event.submitter?.value === 'cancel') {
+      app.renaming = null;
+      return;
+    }
+    event.preventDefault();
+    const session = app.renaming;
+    const title = $('renameTitle').value.trim();
+    if (!session || !title) return;
+    const tags = parseTags($('renameTags').value);
+    dom.renameDialog.close();
+    app.renaming = null;
     try {
-      app.sessionId = sessionId; app.brd = ''; app.epics = []; app.selectedStories.clear();
-      const result = await api(`/api/session/${encodeURIComponent(sessionId)}/state`);
-      app.state = normalizeState(result.state || result); app.revision = Number(result.rev) || 0;
-      await Promise.allSettled([loadTranscript(), loadStories(), loadBrd(false)]);
-      renderState(); renderStories(); renderBrd(); showSessionShell('saved');
-      dom.sessionsDialog.close(); setPhase('complete', 'Saved session reopened', 'Transcript, canvas, document, and backlog are restored.');
-      toast('Session reopened');
-    } catch (error) { showError(`Could not reopen the session: ${error.message}`); }
+      const updated = await api(`/api/session/${encodeURIComponent(session.id)}/settings`, {
+        method: 'PATCH', body: JSON.stringify({ title, settings: { tags } }),
+      });
+      if (app.sessionId === session.id) {
+        app.settings = updated.settings;
+        app.sessionName = updated.title;
+        dom.sessionTitle.textContent = sessionDisplayTitle();
+        renderSessionBrief();
+      }
+      await loadSessions();
+      toast('Session updated');
+    } catch (error) {
+      showError(`Could not rename the session: ${error.message}`);
+    }
+  }
+
+  async function deleteSession(session) {
+    const name = session.title || session.id;
+    if (!window.confirm(
+      `Delete "${name}"? Its transcript, canvas, BRD, and backlog are removed permanently.`)) {
+      return;
+    }
+    try {
+      await api(`/api/session/${encodeURIComponent(session.id)}`, { method: 'DELETE' });
+      if (app.sessionId === session.id) await newSession({ keepHistory: true });
+      await loadSessions();
+      toast('Session deleted');
+    } catch (error) {
+      showError(`Could not delete the session: ${error.message}`);
+    }
+  }
+
+  async function reopenSession(sessionId, { resume = false } = {}) {
+    if (!sessionId) return;
+    await stopCapture();
+    stopTimer();
+    resetTranscript();
+    try {
+      app.sessionId = sessionId;
+      app.brd = '';
+      app.brdCache = {};
+      app.epics = [];
+      app.selectedStories.clear();
+      app.pinned.clear();
+      const detail = await api(`/api/session/${encodeURIComponent(sessionId)}`);
+      app.state = normalizeState(detail.state);
+      app.revision = Number(detail.rev) || 0;
+      app.settings = detail.settings || null;
+      app.sessionName = detail.title || '';
+      app.contextDocuments = detail.context || [];
+      app.resumeFrom = Number(detail.duration) || 0;
+      // The BRD is only refetched when one has already been generated:
+      // generating it costs a provider call the analyst did not ask for.
+      await Promise.allSettled([
+        loadTranscript(),
+        loadStories(),
+        detail.brd_ready ? loadBrd(false) : Promise.resolve(),
+      ]);
+      renderState();
+      renderStories();
+      renderBrd();
+      renderSessionBrief();
+      hideHistory();
+      showSessionShell('live');
+      dom.sessionTimer.textContent = formatTime(app.resumeFrom);
+      setPhase('complete', 'Saved session reopened',
+        'Resume recording to continue this transcript, or review the canvas and generate the BRD.');
+      if (resume) await startSession();
+      else toast('Session reopened');
+    } catch (error) {
+      showError(`Could not reopen the session: ${error.message}`);
+    }
   }
 
   function resetTranscript(message = 'The structured output is ready to review. Start a new session to capture another conversation.') {
@@ -1220,12 +2031,23 @@ if (hasDOM) {
     dom.transcript.append(empty); dom.transcriptEmpty = empty; dom.utteranceCount.textContent = '0 captured';
   }
 
-  async function newSession() {
-    await app.capture.stop();
-    if (app.socket?.readyState <= WebSocket.OPEN) app.socket.close(1000, 'new session');
-    stopTimer(); app.sessionId = null; app.state = { ...EMPTY_STATE }; app.revision = 0; app.brd = ''; app.epics = [];
-    app.pinned.clear(); app.selectedStories.clear(); resetTranscript(); renderState(); renderStories(); renderBrd(); dom.sessionTimer.textContent = '00:00';
-    dom.sessionsDialog.close(); setPhase('idle', 'Ready for a new session', 'Your audio and notes stay on this machine.'); showEntry();
+  async function newSession({ keepHistory = false } = {}) {
+    await stopCapture();
+    stopTimer();
+    Object.assign(app, {
+      sessionId: null, state: { ...EMPTY_STATE }, revision: 0, brd: '', brdCache: {},
+      epics: [], settings: null, sessionName: '', contextDocuments: [], resumeFrom: 0,
+    });
+    app.pinned.clear();
+    app.selectedStories.clear();
+    resetTranscript();
+    renderState(); renderStories(); renderBrd(); renderSessionBrief();
+    dom.sessionTimer.textContent = '00:00';
+    setPhase('idle', 'Ready for a new session', 'Set up a session, or import a transcript.');
+    if (!keepHistory) {
+      hideHistory();
+      showEntry();
+    }
   }
 
   dom.start.addEventListener('click', startSession);
@@ -1233,12 +2055,54 @@ if (hasDOM) {
   dom.stop.addEventListener('click', stopSession);
   dom.exportBrd.addEventListener('click', exportBrd);
   $('dismissError').addEventListener('click', hideError);
-  $('openSessions').addEventListener('click', showSessions);
-  $('newSession').addEventListener('click', newSession);
+  $('openHistory').addEventListener('click', showHistory);
+  $('historyNewSession').addEventListener('click', () => { hideHistory(); showEntry(); openSetup(); });
+  $('openSetup').addEventListener('click', openSetup);
+  dom.setupForm.addEventListener('submit', submitSetup);
+  dom.renameForm.addEventListener('submit', saveRename);
+  dom.historySearch.addEventListener('input', () => {
+    app.historyQuery = dom.historySearch.value;
+    renderHistory();
+  });
+  $('setupContextFile').addEventListener('change', (event) => {
+    addPendingFiles(event.target.files || []);
+    event.target.value = '';
+  });
+  $('setupAddNote').addEventListener('click', () => {
+    const text = $('setupContextText').value.trim();
+    if (!text) return;
+    app.pendingContext.push({ name: `Pasted note ${app.pendingContext.length + 1}.txt`, text });
+    $('setupContextText').value = '';
+    renderPendingContext();
+  });
+  $('setupDropZone').addEventListener('dragover', (event) => {
+    event.preventDefault(); $('setupDropZone').classList.add('is-dragging');
+  });
+  $('setupDropZone').addEventListener('dragleave', () => $('setupDropZone').classList.remove('is-dragging'));
+  $('setupDropZone').addEventListener('drop', (event) => {
+    event.preventDefault();
+    $('setupDropZone').classList.remove('is-dragging');
+    if (event.dataTransfer.files?.length) addPendingFiles(event.dataTransfer.files);
+  });
+  document.querySelectorAll('[data-brd-variant]').forEach((button) => {
+    button.addEventListener('click', () => selectBrdVariant(button.dataset.brdVariant));
+  });
+  document.querySelectorAll('[data-visual-filter]').forEach((button) => {
+    button.addEventListener('click', () => {
+      app.visualFilter = button.dataset.visualFilter;
+      document.querySelectorAll('[data-visual-filter]').forEach((tab) => {
+        const selected = tab === button;
+        tab.classList.toggle('active', selected);
+        tab.setAttribute('aria-pressed', String(selected));
+      });
+      renderVisuals(++app.renderToken);
+    });
+  });
+  dom.storyFormat.addEventListener('change', renderStoryFormatHint);
   $('scrollTranscript').addEventListener('click', () => { dom.transcript.scrollTop = dom.transcript.scrollHeight; });
   dom.editForm.addEventListener('submit', saveEdit);
   $('goHome').addEventListener('click', showEntry);
-  $('chooseLive').addEventListener('click', () => showSessionShell('live'));
+  $('chooseLive').addEventListener('click', () => { showSessionShell('live'); applyCaptureMode(); });
   $('chooseImport').addEventListener('click', () => dom.importDialog.showModal());
   document.querySelectorAll('[data-close-dialog]').forEach((button) => button.addEventListener('click', () => button.closest('dialog').close()));
   dom.importForm.addEventListener('submit', importTranscript);

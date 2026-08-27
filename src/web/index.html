@@ -23,7 +23,7 @@
     </div>
 
     <div class="topbar-actions">
-      <button id="openSessions" class="button button-quiet" type="button" aria-haspopup="dialog">↺ <span>Sessions</span></button>
+      <button id="openHistory" class="button button-quiet" type="button">↺ <span>History</span></button>
       <button id="openSettings" class="button button-quiet" type="button" aria-haspopup="dialog">⚙ <span>Settings</span></button>
     </div>
   </header>
@@ -61,11 +61,33 @@
         </article>
       </div>
 
+      <div class="prepare-note">
+        <div>
+          <strong>Prepare before the room</strong>
+          <p>Name the session, set how deeply to probe, name the delivery platform, and upload the briefing documents. ReqPilot builds a baseline the workshop can react to instead of a blank canvas.</p>
+        </div>
+        <button id="openSetup" class="button button-secondary" type="button" aria-haspopup="dialog">Set up a session</button>
+      </div>
+
       <div class="privacy-note">
         <span class="privacy-mark" aria-hidden="true">✓</span>
         <div><strong id="privacyTitle">Local-first by design</strong><p id="privacyCopy">Session files remain on this machine. Provider status is checked without exposing credentials.</p></div>
         <span id="providerBadge" class="provider-badge">Checking engine…</span>
       </div>
+    </section>
+
+
+    <section id="historyView" class="history-view" hidden aria-labelledby="historyHeading">
+      <header class="artifact-header">
+        <div><span class="eyebrow">Everything you have captured</span><h1 id="historyHeading">Session history</h1><p>Reopen a workshop to review what was discussed and generated, or resume it where you left off.</p></div>
+        <div class="artifact-actions"><button id="historyNewSession" class="button button-primary" type="button">Set up a session</button></div>
+      </header>
+      <div class="history-toolbar">
+        <label class="search-field"><span class="sr-only">Search sessions</span><input id="historySearch" type="search" placeholder="Search by name, tag, or platform" autocomplete="off"></label>
+        <div id="historyTags" class="tag-filter" role="group" aria-label="Filter by tag"></div>
+        <span id="historyCount" class="count-badge">0 sessions</span>
+      </div>
+      <div id="historyList" class="history-list" aria-live="polite"><p class="section-empty">Loading saved sessions…</p></div>
     </section>
 
     <section id="sessionShell" class="session-shell" hidden>
@@ -84,9 +106,10 @@
           <div><strong id="statusLabel">Ready to listen</strong><span id="statusDetail">Your audio and notes stay on this machine.</span></div>
         </div>
         <div class="mic-picker"><label for="micDevice">Microphone</label><select id="micDevice"><option value="">System default</option></select></div>
+        <div class="capture-mode"><span class="eyebrow">Capture</span><strong id="captureMode">Checking…</strong></div>
         <div class="recording-actions">
           <span id="sessionTimer" class="timer" aria-label="Session duration">00:00</span>
-          <button id="startSession" class="button button-primary" type="button"><span class="record-icon" aria-hidden="true"></span> Start listening</button>
+          <button id="startSession" class="button button-primary" type="button"><span class="record-icon" aria-hidden="true"></span> <span id="startLabel">Start listening</span></button>
           <button id="pauseSession" class="button button-secondary" type="button" hidden>Pause</button>
           <button id="stopSession" class="button button-danger" type="button" hidden>Stop &amp; analyze</button>
         </div>
@@ -105,10 +128,15 @@
           <section class="pane canvas-pane" aria-labelledby="canvasHeading">
             <header class="pane-header"><div><span class="eyebrow">Living document</span><h1 id="canvasHeading">Requirements canvas</h1></div><span id="stateRevision" class="revision-badge">Waiting for analysis</span></header>
             <div id="canvas" class="canvas-content" aria-live="polite">
+              <div id="sessionBrief" class="session-brief" hidden></div>
               <section class="canvas-section" aria-labelledby="summaryHeading"><div class="section-heading"><h2 id="summaryHeading">What we understand</h2><span id="summaryCount" class="section-count">0</span></div><div id="summaryList" class="summary-list"><p class="section-empty">The summary will take shape after analysis.</p></div></section>
               <section class="canvas-section" aria-labelledby="requirementsHeading"><div class="section-heading"><h2 id="requirementsHeading">Requirements</h2><span id="requirementsCount" class="section-count">0</span></div><div id="requirementsList" class="card-list"><p class="section-empty">Captured needs and constraints will appear here.</p></div></section>
               <section class="canvas-section" aria-labelledby="decisionsHeading"><div class="section-heading"><h2 id="decisionsHeading">Decisions</h2><span id="decisionsCount" class="section-count">0</span></div><div id="decisionsList" class="card-list compact-cards"><p class="section-empty">Confirmed choices will be separated from assumptions.</p></div></section>
-              <section class="canvas-section" aria-labelledby="visualsHeading"><div class="section-heading"><h2 id="visualsHeading">Processes &amp; metrics</h2><span id="visualsCount" class="section-count">0</span></div><div id="visualsList" class="visuals-grid"><p class="section-empty">Flows and metrics appear when the evidence supports them.</p></div></section>
+              <section class="canvas-section" aria-labelledby="visualsHeading">
+                <div class="section-heading"><h2 id="visualsHeading">Processes &amp; metrics</h2><span id="visualsCount" class="section-count">0</span></div>
+                <nav class="visual-tabs" aria-label="Process phase"><button class="visual-tab active" type="button" data-visual-filter="all" aria-pressed="true">All</button><button class="visual-tab" type="button" data-visual-filter="as_is" aria-pressed="false">Current (as-is)</button><button class="visual-tab" type="button" data-visual-filter="to_be" aria-pressed="false">Future (to-be)</button><button class="visual-tab" type="button" data-visual-filter="metric" aria-pressed="false">Metrics</button></nav>
+                <div id="visualsList" class="visuals-grid"><p class="section-empty">Flows and metrics appear when the evidence supports them.</p></div>
+              </section>
             </div>
           </section>
 
@@ -124,12 +152,18 @@
 
       <section id="brdView" class="app-view artifact-view" hidden aria-labelledby="brdHeading">
         <header class="artifact-header"><div><span class="eyebrow">Continuously generated</span><h1 id="brdHeading">Business requirements document</h1><p>Review the structured narrative alongside its transcript evidence.</p></div><div class="artifact-actions"><button id="refreshBrd" class="button button-quiet" type="button">Regenerate</button><button id="exportBrd" class="button button-secondary" type="button">Download Markdown</button><a id="exportBrdDocx" class="button button-primary" href="#" download>Download DOCX</a></div></header>
+        <nav class="variant-tabs" aria-label="Document depth"><button class="variant-tab active" type="button" data-brd-variant="detailed" aria-pressed="true">Detailed BRD<small>Full BABOK structure with traceability</small></button><button class="variant-tab" type="button" data-brd-variant="summary" aria-pressed="false">Executive summary<small>The short read for a sponsor</small></button></nav>
         <div class="document-layout"><aside class="document-outline" aria-label="BRD status"><span class="status-label">Document status</span><strong id="brdStatus">Not generated</strong><p id="brdMeta">Generate a BRD when the transcript has been analyzed.</p><div class="traceability-note"><span aria-hidden="true">⌖</span><p><strong>Traceable by default</strong>Evidence references point back to the source utterances.</p></div></aside><article id="brdPreview" class="markdown-preview"><div class="artifact-empty"><span>▤</span><h2>Your BRD will appear here</h2><p>ReqPilot prepares scope, requirements, decisions, gaps, and evidence links.</p></div></article></div>
       </section>
 
       <section id="storiesView" class="app-view artifact-view" hidden aria-labelledby="storiesHeading">
         <header class="artifact-header"><div><span class="eyebrow">Delivery workspace</span><h1 id="storiesHeading">Epics &amp; user stories</h1><p>Refine the backlog before sending anything to Jira.</p></div><div class="artifact-actions"><button id="exportStoriesDocx" class="button button-secondary" type="button" disabled>Download Word backlog</button><button id="exportStoriesCsv" class="button button-quiet" type="button" disabled>Download CSV</button><button id="generateStories" class="button button-primary" type="button">Generate from requirements</button></div></header>
-        <div class="story-toolbar"><span id="storySummary">No stories generated</span><div><button id="selectAllStories" class="text-button" type="button">Select all</button><button id="mergeStories" class="button button-quiet" type="button" disabled>Merge selected</button></div></div>
+        <div class="story-toolbar">
+          <span id="storySummary">No stories generated</span>
+          <label class="format-picker" for="storyFormat">Story format <select id="storyFormat"></select></label>
+          <div><button id="selectAllStories" class="text-button" type="button">Select all</button><button id="mergeStories" class="button button-quiet" type="button" disabled>Merge selected</button></div>
+        </div>
+        <p id="storyFormatHint" class="format-hint"></p>
         <div id="storiesList" class="stories-list"><div class="artifact-empty"><span>◇</span><h2>Turn requirements into a ready backlog</h2><p>Stories include the user outcome, acceptance criteria, and transcript evidence.</p><button class="button button-primary" type="button" data-generate-stories>Generate epics &amp; stories</button></div></div>
       </section>
 
@@ -157,7 +191,78 @@
     </form>
   </dialog>
 
-  <dialog id="sessionsDialog" class="sessions-dialog" aria-labelledby="sessionsHeading"><form method="dialog" class="dialog-shell"><header><div><span class="eyebrow">Local workspace</span><h2 id="sessionsHeading">Saved sessions</h2></div><button class="icon-button" value="cancel" aria-label="Close sessions">×</button></header><div id="sessionsList" class="sessions-list"><p class="section-empty">Loading saved sessions…</p></div><footer><p>Transcript, canvas, BRD, and backlog restore together.</p><button id="newSession" class="button button-primary" value="cancel" type="button">New session</button></footer></form></dialog>
+
+  <dialog id="setupDialog" class="setup-dialog" aria-labelledby="setupHeading">
+    <form id="setupForm" class="dialog-shell dialog-wide">
+      <header><div><span class="eyebrow">Before the workshop</span><h2 id="setupHeading">Set up the session</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="Close setup">×</button></header>
+      <div class="dialog-body">
+        <label class="field-label" for="setupTitle">Session name</label>
+        <input id="setupTitle" name="title" type="text" maxlength="200" placeholder="e.g. Pega PULS — CCM integration for document generation">
+
+        <label class="field-label" for="setupTags">Tags <span>comma separated, used by the history page</span></label>
+        <input id="setupTags" name="tags" type="text" maxlength="200" placeholder="pega, ccm, phase-1">
+
+        <div class="field-row">
+          <label class="field-label" for="setupDepth">Analysis depth
+            <select id="setupDepth" name="analysis_depth">
+              <option value="high_level">High level — capabilities and outcomes</option>
+              <option value="balanced" selected>Balanced — functional, medium depth</option>
+              <option value="detailed">Detailed — rules, data, and exceptions</option>
+            </select>
+          </label>
+          <label class="field-label" for="setupFocus">Focus
+            <select id="setupFocus" name="analysis_focus">
+              <option value="functional" selected>Functional business requirements</option>
+              <option value="functional_integration">Functional plus integrations</option>
+              <option value="process">Process and operating model</option>
+            </select>
+          </label>
+        </div>
+        <p class="field-hint">Depth decides how far the copilot drills in. Keep it balanced unless you want field-level questions.</p>
+
+        <div class="field-row">
+          <label class="field-label" for="setupPlatform">Delivery platform <span>optional</span>
+            <input id="setupPlatform" name="platform" type="text" maxlength="80" placeholder="e.g. Pega, Salesforce, ServiceNow">
+          </label>
+          <label class="field-label" for="setupStoryFormat">Story format
+            <select id="setupStoryFormat" name="story_format"></select>
+          </label>
+        </div>
+        <label class="field-label" for="setupPlatformNotes">Platform capability notes <span>optional</span></label>
+        <textarea id="setupPlatformNotes" name="platform_notes" rows="3" placeholder="What the platform can and cannot do here. Requirements outside it are raised as platform-fit gaps."></textarea>
+
+        <div class="context-block">
+          <div class="section-heading"><h3>Briefing documents</h3><span id="setupContextCount" class="section-count">0</span></div>
+          <p class="field-hint">Scope notes, current-state documentation, prior requirements. These seed a baseline canvas and stay background — they never become transcript evidence.</p>
+          <div id="setupDropZone" class="drop-zone compact">
+            <input id="setupContextFile" type="file" multiple accept=".txt,.md,.markdown,.csv,.vtt,.docx">
+            <span class="upload-mark" aria-hidden="true">↑</span><strong>Drop briefing documents or choose files</strong><p>TXT, MD, CSV, VTT, or DOCX</p>
+          </div>
+          <label class="sr-only" for="setupContextText">Paste briefing notes</label>
+          <textarea id="setupContextText" rows="3" placeholder="…or paste briefing notes here"></textarea>
+          <button id="setupAddNote" class="button button-quiet" type="button">Add pasted note</button>
+          <div id="setupContextList" class="context-list"><p class="section-empty">No briefing documents added.</p></div>
+        </div>
+      </div>
+      <footer>
+        <p id="setupStatus">A baseline is generated from the documents when you add any.</p>
+        <button class="button button-quiet" type="button" data-close-dialog>Cancel</button>
+        <button id="setupSubmit" class="button button-primary" type="submit">Open the session</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="renameDialog" class="edit-dialog" aria-labelledby="renameHeading">
+    <form id="renameForm" method="dialog" class="dialog-shell">
+      <header><h2 id="renameHeading">Rename and retag</h2><button class="icon-button" value="cancel" type="submit" aria-label="Cancel rename">×</button></header>
+      <label for="renameTitle">Session name</label>
+      <input id="renameTitle" type="text" maxlength="200" required>
+      <label for="renameTags">Tags <span>comma separated</span></label>
+      <input id="renameTags" type="text" maxlength="200">
+      <footer><button class="button button-quiet" value="cancel" type="submit">Cancel</button><button id="saveRename" class="button button-primary" value="default" type="submit">Save</button></footer>
+    </form>
+  </dialog>
+
 
   <dialog id="settingsDialog" class="settings-dialog" aria-labelledby="settingsHeading"><form method="dialog" class="dialog-shell"><header><div><span class="eyebrow">Runtime status</span><h2 id="settingsHeading">Privacy &amp; providers</h2></div><button class="icon-button" value="cancel" aria-label="Close settings">×</button></header><div id="configStatus" class="settings-body"><p class="section-empty">Checking the local engine…</p></div><footer><p>Secrets are read by the server and are never returned here.</p><button class="button button-primary" value="cancel">Done</button></footer></form></dialog>
 

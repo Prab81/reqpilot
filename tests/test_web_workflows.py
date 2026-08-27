@@ -110,8 +110,9 @@ def test_backlog_downloads_and_diagram_embedding_are_wired() -> None:
     ):
         assert fragment in source
     # The BRD Word download posts collected diagram images instead of a bare GET.
-    assert re.search(r"exportBrdDocxWithDiagrams.*method: 'POST'.*JSON\.stringify\(\{ diagrams \}\)",
-                     source, flags=re.S)
+    assert re.search(
+        r"exportBrdDocxWithDiagrams.*method: 'POST'.*JSON\.stringify\(\{ diagrams, variant",
+        source, flags=re.S)
 
 
 def test_jira_interface_does_not_collect_or_render_stored_secrets() -> None:
@@ -132,8 +133,13 @@ def test_saved_session_restore_loads_all_artifact_workspaces() -> None:
     block = reopen.group(0)
     assert "loadTranscript()" in block
     assert "loadStories()" in block
-    assert "loadBrd(false)" in block
-    assert "showSessionShell('saved')" in block
+    # The BRD is restored only when one was already generated, so reopening a
+    # session never silently spends a provider call.
+    assert "detail.brd_ready ? loadBrd(false)" in block
+    # Reopening lands in the live shell so the session can be resumed, not in a
+    # read-only view of what was captured before.
+    assert "showSessionShell('live')" in block
+    assert "if (resume) await startSession()" in block
 
 
 def test_normalizers_accept_backend_response_variants() -> None:

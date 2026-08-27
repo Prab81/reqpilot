@@ -56,11 +56,17 @@ def test_document_has_complete_unique_three_pane_contract() -> None:
 
     assert len(parser.ids) == len(set(parser.ids)), "HTML ids must remain unique"
     assert {"main", "aside", "nav", "header"}.issubset(parser.landmarks)
-    assert {"sessionsDialog", "editDialog"}.issubset(parser.dialogs)
+    assert {"setupDialog", "renameDialog", "editDialog", "importDialog",
+            "settingsDialog"}.issubset(parser.dialogs)
     required = {
         "startSession", "pauseSession", "stopSession", "micDevice",
         "transcript", "summaryList", "requirementsList", "decisionsList",
         "visualsList", "questionList", "gapsList", "exportBrd",
+        # Session setup, the history page, and the format/variant pickers.
+        "setupTitle", "setupTags", "setupDepth", "setupPlatform",
+        "setupPlatformNotes", "setupStoryFormat", "setupContextFile",
+        "historyView", "historyList", "historySearch", "historyTags",
+        "storyFormat", "captureMode", "sessionBrief",
     }
     assert required.issubset(parser.ids)
     assert parser.scripts == ["./vendor/mermaid.min.js", "./app.js"]
@@ -82,8 +88,11 @@ def test_assets_are_local_and_include_accessible_responsive_states() -> None:
 def test_application_exposes_protocol_and_feature_hooks() -> None:
     source = (WEB / "app.js").read_text(encoding="utf-8")
 
-    for control_type in ("start", "stop"):
-        assert f"type: '{control_type}'" in source
+    # Both capture paths: WebSocket control frames and the REST ingest.
+    for control_type in ("start", "stop", "pause", "resume"):
+        assert f"sendControl('{control_type}')" in source or f"type: '{control_type}'" in source
+    assert "/utterances" in source
+    assert "BrowserSpeech" in source
     for event_type in ("partial", "final", "state", "status", "error"):
         assert f"case '{event_type}'" in source
     for action in ("pin", "dismiss", "edit", "asked", "answered", "parked"):
